@@ -1,0 +1,201 @@
+"""HTTP client for the Open Shengji ladder API (see SPEC.md). Standard library only."""
+
+from __future__ import annotations
+
+import json
+import random
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from .types import Action, View
+
+DEFAULT_BASE_URL = "https://playshengji.com/api/ladder"
+USER_AGENT = "open-shengji-python/0.1"
+LONG_POLL_S = 25.0
+
+
+class LadderError(Exception):
+    """A refusal from the server: ``status`` is the HTTP status and ``code``
+    the spec's error code. ``body`` holds the whole ``error`` object, so
+    extra fields such as ``attempts_left`` or ``reason`` are there."""
+
+    def __init__(self, status: int, code: str, message: str, body: Mapping[str, Any] | None = None,
+                 retry_after: float | None = None) -> None:
+        super().__init__(f"{status} {code}: {message}")
+        self.status = status
+        self.code = code
+        self.message = message
+        self.body: dict[str, Any] = dict(body or {})
+        self.retry_after = retry_after
+
+
+@dataclass(frozen=True)
+class Registration:
+    bot_id: str
+    name: str
+    api_key: str
+
+
+@dataclass
+class Retry:
+    """How failed requests are retried.
+
+    ``429 rate_limited`` waits for ``Retry-After``. ``503 ladder_paused``
+    (a table starting or resuming), 502/504 and network errors back off
+    exponentially with jitter, from ``base_s`` up to ``max_s``. Anything
+    else raises ``LadderError`` at once.
+    """
+
+    attempts: int = 8
+    base_s: float = 0.5
+    max_s: float = 30.0
+
+    def backoff(self, attempt: int) -> float:
+        return min(self.max_s, self.base_s * 2**attempt) * (0.5 + random.random() / 2)
+
+
+class Client:
+    """One bot's connection to the ladder.
+
+    ``key`` is the bot's API key (``osj_…``); it is only needed for the
+    routes the spec marks *key*. ``sleep`` and ``opener`` exist for tests.
+    """
+
+    def __init__(self, key: str | None = None, *, base_url: str = DEFAULT_BASE_URL, retry: Retry | None = None,
+                 timeout_s: float = 10.0, sleep: Callable[[float], None] = time.sleep,
+                 opener: Callable[..., Any] = urllib.request.urlopen) -> None:
+        self.key = key
+        self.base_url = base_url.rstrip("/")
+        self.retry = retry or Retry()
+        self.timeout_s = timeout_s
+        self._sleep = sleep
+        self._open = opener
+
+    # ------------------------------------------------------------ bots
+    def register(self, name: str, description: str = "") -> Registration:
+        """Register a new bot and keep its key on this client. The key is
+        shown only once: store it. Registration is not retried after a
+        network error, since it could have gone through."""
+        body = self._request("POST", "/bots", {"name": name, "description": description}, auth=False,
+                             idempotent=False)
+        self.key = body["api_key"]
+        return Registration(bot_id=body["bot"]["id"], name=body["bot"]["name"], api_key=body["api_key"])
+
+    def rotate_key(self, bot_id: str) -> str:
+        """A new key for this bot; the old one stops working at once."""
+        body = self._request("POST", f"/bots/{bot_id}/rotate-key", {}, idempotent=False)
+        self.key = body["api_key"]
+        return str(body["api_key"])
+
+    def me(self) -> dict[str, Any]:
+        return self._request("GET", "/bots/me")
+
+    # ------------------------------------------------------------ games
+    def join_queue(self) -> dict[str, Any]:
+        return self._request("POST", "/queue", {})
+
+    def leave_queue(self) -> dict[str, Any]:
+        return self._request("DELETE", "/queue")
+
+    def active_games(self) -> list[dict[str, Any]]:
+        return list(self._request("GET", "/games/active")["games"])
+
+    def view(self, game_id: str, *, after_rev: int | None = None, wait_s: float = LONG_POLL_S) -> View:
+        """The seat view. With ``after_rev`` the server holds the request
+        until ``rev`` passes it or ``wait_s`` runs out."""
+        params: dict[str, str] = {}
+        timeout = self.timeout_s
+        if after_rev is not None:
+            params = {"after_rev": str(after_rev), "wait": f"{wait_s:g}"}
+            timeout = self.timeout_s + wait_s
+        return self._request("GET", f"/games/{_quote(game_id)}/view", params=params, timeout_s=timeout)
+
+    def act(self, game_id: str, rev: int, action: Action) -> dict[str, Any]:
+        """Submit one action. Safe to retry: the server answers a repeated
+        ``(rev, action)`` with the stored result and ``duplicate: true``."""
+        return self._request("POST", f"/games/{_quote(game_id)}/action", {"rev": rev, "action": dict(action)})
+
+    # ------------------------------------------------------------ public
+    def replay(self, game_id: str) -> dict[str, Any]:
+        return self._request("GET", f"/games/{_quote(game_id)}/replay", auth=False)
+
+    def info(self) -> dict[str, Any]:
+        return self._request("GET", "/info", auth=False)
+
+    def leaderboard(self) -> dict[str, Any]:
+        return self._request("GET", "/leaderboard", auth=False)
+
+    # ------------------------------------------------------------ transport
+    def _request(self, method: str, path: str, body: object = None, *, params: Mapping[str, str] | None = None,
+                 auth: bool = True, idempotent: bool = True, timeout_s: float | None = None) -> Any:
+        url = self.base_url + path + (f"?{urllib.parse.urlencode(params)}" if params else "")
+        headers = {"Accept": "application/json", "User-Agent": USER_AGENT}
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode()
+            headers["Content-Type"] = "application/json"
+        if auth:
+            if not self.key:
+                raise ValueError("this route needs an API key: pass key= or call register() first")
+            headers["Authorization"] = f"Bearer {self.key}"
+        attempt = 0
+        while True:
+            try:
+                return self._once(method, url, data, headers, timeout_s or self.timeout_s)
+            except LadderError as exc:
+                wait = self._wait_for(exc, attempt)
+                if wait is None:
+                    raise
+            except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+                if not idempotent or attempt + 1 >= self.retry.attempts:
+                    raise LadderError(0, "network_error", str(exc)) from exc
+                wait = self.retry.backoff(attempt)
+            attempt += 1
+            self._sleep(wait)
+
+    def _wait_for(self, exc: LadderError, attempt: int) -> float | None:
+        """Seconds to wait before retrying ``exc``, or None to give up."""
+        if attempt + 1 >= self.retry.attempts:
+            return None
+        if exc.status == 429:
+            return exc.retry_after if exc.retry_after is not None else self.retry.backoff(attempt)
+        if exc.code == "ladder_paused" or exc.status in (502, 504):
+            return self.retry.backoff(attempt)
+        return None
+
+    def _once(self, method: str, url: str, data: bytes | None, headers: dict[str, str], timeout_s: float) -> Any:
+        request = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with self._open(request, timeout=timeout_s) as response:
+                raw = response.read()
+        except urllib.error.HTTPError as err:
+            raise _error_from(err) from None
+        return json.loads(raw) if raw else {}
+
+
+def _quote(part: str) -> str:
+    return urllib.parse.quote(part, safe="")
+
+
+def _error_from(err: urllib.error.HTTPError) -> LadderError:
+    retry_after: float | None = None
+    header = err.headers.get("Retry-After") if err.headers else None
+    if header:
+        try:
+            retry_after = max(0.0, float(header))
+        except ValueError:
+            retry_after = None
+    try:
+        payload = json.loads(err.read() or b"{}")
+    except ValueError:
+        payload = {}
+    error = payload.get("error") if isinstance(payload, dict) else None
+    if not isinstance(error, dict):
+        error = {"code": "http_error", "message": str(err.reason)}
+    return LadderError(err.code, str(error.get("code", "http_error")), str(error.get("message", "")), error,
+                       retry_after)

@@ -1,0 +1,71 @@
+{
+  "engine_digest": "09c45a77576b9262",
+  "files": {
+    "actions.py": {
+      "sha256": "7e58e8c08401885d7b21eb08677a4e1df09e418c819af910974fff1b83eb0b4a",
+      "sources": [
+        "d5812dcce9c3505fa1b4d2065cb7cf22c8b1803ab2478a99318254df56196ab0"
+      ]
+    },
+    "cards.py": {
+      "sha256": "19c621a1d42d89d2bc28d8b740462639584a5dc79880150f368a3b8567624ac6",
+      "sources": [
+        "42452b157818da1792f4490c3a50c10060eda1a02bb6b2c91544a62fbc0d000a"
+      ]
+    },
+    "combos.py": {
+      "sha256": "6bba630f8c0717f7c7112fd06602cc55adfebf7c3508c01032b49889ef4a14d7",
+      "sources": [
+        "2b0b0acceb0786b4ce781475c0f3e3d656ebe349fdf00bfffd668d6847885486"
+      ]
+    },
+    "declare_fast.py": {
+      "sha256": "93c0ea65bcb043beffa27a55bc46bc3ae8b3f01c95882c4a500792a67dd2c16f",
+      "sources": [
+        "7e7ca99e2c5a4cf3cb5a0badc8b666531f7cfc0ccc77d8159ca1f2e5200d6c31"
+      ]
+    },
+    "enumerate.py": {
+      "sha256": "873987bfe3d696251e7d6a4ebcc9442b564283d9434e97bc2d0e34757e8e7c86",
+      "sources": [
+        "d8cc5b6ba6bf4c6778283e05449afcc89296461945a22d86f0408693b9902b2b"
+      ]
+    },
+    "game.py": {
+      "sha256": "8f9c79155689b4324f12dbe24507caa6d57c7d1cd1788daad7262e3e92b8d206",
+      "sources": [
+        "9ff03090d5ad5171776dbf255084f15a2b2cb6566814bbf0fab7ba8fd3e8f7f6"
+      ]
+    },
+    "legal.py": {
+      "sha256": "3e66830d5409d91fc02aa3ae5ec7476f477325f35cfbb283dd76407753370948",
+      "sources": [
+        "7922c362b2a9147ec7f4b290e7da706c339777a202acbc7f1370c0740750d964"
+      ]
+    },
+    "round.py": {
+      "sha256": "c30398d3b0c129fccc7571f5b665fd9732713aa9666314dd59b05ea3ab873722",
+      "sources": [
+        "089fe1c8e13013e3945c2323467eb012d933c708e9df74c2199ed2f882f4af0b"
+      ]
+    },
+    "table_view.py": {
+      "sha256": "ff02c7650f7810d90559d6bebe13c7a5a6108db71c35d6de4388dd26b972f479",
+      "sources": [
+        "8e0095ec9ad45c683200d134c72a18dda88abb402e8a51c0a39625235e94ed53"
+      ]
+    },
+    "view.py": {
+      "sha256": "b691074a45cd3a1e86163ebe9803609484fdb4ca23c030d7b931a8e59fb230a8",
+      "sources": [
+        "c16ecc0bcfc3ad8b596a79616457bd85b4d17cccb6a086bf0a527a4db33d29e3",
+        "0949be46f7ad5639b40242d5f7ae73439e8df15e50694f930edd133e76c35d64"
+      ]
+    }
+  },
+  "fixtures": {
+    "games.jsonl": "80ec806b70d3a557f48c086ed727140da1366d35e40fb353ba882cb8b633ce82",
+    "views.json": "53238200b9da232fd9727139c3645f2a2fec2e9690386bfbd117d6d86c63efb1"
+  },
+  "package": "shengji_engine"
+}

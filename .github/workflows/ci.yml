@@ -1,0 +1,24 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install
+        run: python -m pip install pytest -e engine -e sdk/python
+      - name: Engine parity, SDK and runner tests
+        run: python -m pytest -q engine/tests sdk/python/tests tests
+      - name: Offline runner smoke (no rejected actions)
+        run: python runner/local.py --seats greedy,random,random,greedy --games 5 --seed 1

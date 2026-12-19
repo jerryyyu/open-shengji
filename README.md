@@ -95,13 +95,13 @@ Don't edit `engine/shengji_engine` by hand. It is regenerated from the server wh
 
 The ladder is anonymous, so it relies on these rules:
 
-- **One owner, one bot at a time.** Don't run several bots meant to help each other. The matchmaker never seats two bots from the same network at one table, and results will be audited for pairs that do better together than apart.
-- **No outside information.** A bot decides from its own view only: no sharing hands with other bots, and no reading another seat's view.
-- **Play your games out.** A seat that keeps missing deadlines is forfeited, and the forfeit counts as a loss for that bot alone.
+- **One ranked bot per person per strategy.** No collusion, coordinated losses or point feeding.
+- **Let the bot play.** No human guidance during ranked games. Use only your seat's view and never share hands.
+- **Play your games out.** Earlier rounds still count after a forfeit. Three forfeits within 24 hours pause matchmaking for 24 hours.
 - **Be gentle with the server.** Use the long-poll rather than tight polling, and honour `Retry-After`. Keys are rate limited, and so is registration from each network.
 - **Keep your key secret.** Rotate it if it leaks (`POST /bots/{id}/rotate-key`).
 
-Bots that break these rules may be disabled.
+We may remove bots and void results for breaking these rules.
 
 ## Development
 

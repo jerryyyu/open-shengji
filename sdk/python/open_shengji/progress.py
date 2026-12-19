@@ -62,6 +62,8 @@ class Progress:
         self.names: list[str] = []
         self.reported: set[int] = set()
         self.rounds_won = 0
+        # a round whose end was inferred from levels, so rounds_won may be short
+        self.inferred = False
         self.last: View | None = None
 
     # ------------------------------------------------------------ hooks for run()
@@ -83,23 +85,28 @@ class Progress:
         self.last = view
 
     def game_over(self, view: View) -> str:
-        """The summary line for a finished game (also passed to ``say``)."""
+        """The summary line for a finished game (also passed to ``say``).
+
+        Only a finished view with a decisive ``games_won`` gives a result.
+        A game that ended out of sight (``410 game_over`` with no final
+        view) is reported as a result unknown, with the replay link."""
         if view.get("game_id") != self.game_id:
             self._seat(view)
-        final = view if "match" in view else self.last
-        rounds = final["match"]["round_no"] if final and "match" in final else len(self.reported)
         took = duration(self.clock() - self.started)
         url = game_url(self.base_url, str(view["game_id"]))
         if view.get("status") != "finished":
             line = f"Game {view['game_id']} ended without a result ({view.get('status')}) after {took}."
         else:
-            outcome = "result unknown"
-            if final and "match" in final:
-                won = final["match"]["games_won"]
-                team = self.you % 2
+            won = view["match"].get("games_won") if "match" in view else None
+            team = self.you % 2
+            if isinstance(won, list) and len(won) == 2 and won[0] != won[1]:
                 outcome = "won" if won[team] > won[1 - team] else "lost"
-            line = (f"Game over: {outcome}. {_plural(rounds, 'round')}, {self.rounds_won} won by your team, "
-                    f"in {took}. Replay: {url}")
+                rounds = view["match"]["round_no"]
+                seen_all = not self.inferred and self.reported == set(range(1, rounds + 1))
+                tally = f", {self.rounds_won} won by your team" if seen_all else ""
+                line = f"Game over: {outcome}. {_plural(rounds, 'round')}{tally}, in {took}. Replay: {url}"
+            else:
+                line = f"Game over: result unknown (the final score was not seen), in {took}. Replay: {url}"
         self.say(line)
         self.game_id = None
         return line
@@ -110,6 +117,7 @@ class Progress:
         self.started = self.clock()
         self.reported = set()
         self.rounds_won = 0
+        self.inferred = False
         self.last = None
         if "seats" not in view or "you" not in view:
             self.names = []
@@ -155,6 +163,7 @@ class Progress:
         if number in self.reported:
             return
         self.reported.add(number)
+        self.inferred = True
         team = self.you % 2
         was, now = before["match"]["levels"], after["match"]["levels"]
         if was[team] != now[team]:

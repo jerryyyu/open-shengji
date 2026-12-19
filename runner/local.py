@@ -13,17 +13,21 @@ on the ladder.
 games (200 by default) against ``--vs`` (greedy by default), half with the
 bot in seats 0 and 2 and half, on the same deals, in seats 1 and 3, so the
 seat advantage cancels. The bot is READY when it wins at least 55% of the
-games, over at least 200, with 0 rejected and 0 slow decisions; the exit
-status is 0 only then.
+games, over at least 200 full games from level 2 under the ladder's 30 s
+deadline, with 0 rejected and 0 slow decisions; the exit status is 0 only
+then. ``--deadline`` and ``--start-level`` still work with ``--bot``, for
+exploring, but such a run is never READY, and its slow decisions are
+counted against the ladder's budget whatever deadline the views show.
 
 The table follows the server's order: the deal card by card (every seat
 holding a declaration is asked after each card), the final window from seat
 0, the burial, then every play. Views come from the same code the server
 uses. A rejected action (bad shape, a bot exception or illegal) is replaced
 by the ladder's autoplay and counted once. A slow decision is one the SDK
-would cut off on the ladder: longer than the deadline less the SDK's margin,
-or, for a declaration during the deal, longer than the SDK lets the bot
-think between cards. With ``--seats``, any rejection makes the runner exit 1.
+would cut off: longer than the deadline less the SDK's margin, or, for a
+declaration during the deal, longer than the SDK lets the bot think between
+cards. With ``--seats`` the deadline is ``--deadline``, and any rejection
+makes the runner exit 1.
 """
 
 from __future__ import annotations
@@ -57,7 +61,8 @@ from shengji_engine.view import LadderSeat, Strikes, seat_view  # noqa: E402
 from open_shengji.loop import DEAL_THINK_S, MARGIN_S  # noqa: E402
 
 DEADLINE_S = 30.0
-# The ladder bar: games won against greedy, over both seatings.
+# The ladder bar: full games won against greedy, over both seatings.
+BAR_START_LEVEL = "2"
 BAR_WIN_RATE = 0.55
 BAR_GAMES = 200
 BAR_OPPONENT = "greedy"
@@ -116,7 +121,8 @@ class LocalTable:
     """One game for four bots; it supplies what ``seat_view`` reads."""
 
     def __init__(self, bots: list[Bot], names: list[str], *, seed: int, game_no: int, start_level: str,
-                 deadline_s: float, record: list[dict[str, Any]] | None = None) -> None:
+                 deadline_s: float, slow_deadline_s: float | None = None,
+                 record: list[dict[str, Any]] | None = None) -> None:
         self.game_id = f"g_local{game_no}"
         self.rev = 0
         self.status = "active"
@@ -126,6 +132,8 @@ class LocalTable:
         self.bots = bots
         self.seed = seed
         self.deadline_s = deadline_s
+        # the deadline that slow decisions are counted against
+        self.slow_deadline_s = deadline_s if slow_deadline_s is None else slow_deadline_s
         self.stats = [SeatStats() for _ in range(4)]
         self.record = record
         self._clock: set[int] = set()
@@ -162,7 +170,7 @@ class LocalTable:
         stats.think_s += took
         stats.max_think_s = max(stats.max_think_s, took)
         stats.times.append(took)
-        stats.slow += took > (DEAL_THINK_S if kind == "deal" else self.deadline_s - MARGIN_S)
+        stats.slow += took > (DEAL_THINK_S if kind == "deal" else self.slow_deadline_s - MARGIN_S)
         return view, action
 
     def reject(self, seat: int, why: str) -> None:
@@ -323,12 +331,17 @@ def summarize(specs: list[str], runs: list[dict[str, Any]]) -> dict[str, Any]:
     return {"seats": specs, "seatings": len(runs), "games": sum(len(r["games"]) for r in runs), "sides": sides}
 
 
-def verdict(summary: dict[str, Any], opponent: str) -> dict[str, Any]:
+def verdict(summary: dict[str, Any], opponent: str, *, start_level: str = BAR_START_LEVEL,
+            deadline_s: float = DEADLINE_S) -> dict[str, Any]:
     """READY when the bot in side 0 clears the ladder bar."""
     bot = summary["sides"][0]
     reasons = []
     if opponent != BAR_OPPONENT:
         reasons.append(f"the bar is measured against {BAR_OPPONENT}, not {opponent}")
+    if start_level != BAR_START_LEVEL:
+        reasons.append(f"games started at level {start_level}; the bar is full games from {BAR_START_LEVEL}")
+    if deadline_s != DEADLINE_S:
+        reasons.append(f"views showed a {deadline_s:g} s deadline; the bar uses the ladder's {DEADLINE_S:g} s")
     if bot["games"] < BAR_GAMES:
         reasons.append(f"{bot['games']} games played; the bar needs at least {BAR_GAMES}")
     if bot["win_rate"] < BAR_WIN_RATE:
@@ -339,7 +352,9 @@ def verdict(summary: dict[str, Any], opponent: str) -> dict[str, Any]:
         reasons.append(f"{bot['slow']} slow decisions; the bar is 0")
     return {"ready": not reasons, "reasons": reasons,
             "bar": {"opponent": BAR_OPPONENT, "min_games": BAR_GAMES, "min_win_rate": BAR_WIN_RATE,
-                    "rejected": 0, "slow": 0, "seatings": "both, on the same deals"}}
+                    "rejected": 0, "slow": 0, "seatings": "both, on the same deals",
+                    "start_level": BAR_START_LEVEL, "deadline_s": DEADLINE_S},
+            "run": {"start_level": start_level, "deadline_s": deadline_s}}
 
 
 def seat_table(names: list[str], games: list[dict[str, Any]], stats: list[SeatStats]) -> list[str]:
@@ -410,7 +425,8 @@ def play_seating(specs: list[str], games: int, args: argparse.Namespace, shift: 
     for n in range(games):
         record: list[dict[str, Any]] | None = [] if args.record else None
         table = LocalTable(bots, names, seed=args.seed, game_no=n, start_level=args.start_level,
-                           deadline_s=args.deadline, record=record)
+                           deadline_s=args.deadline, slow_deadline_s=DEADLINE_S if args.bot else None,
+                           record=record)
         rounds = table.play()
         played.append({"rounds": rounds, "winner_team": rounds[-1]["winner_team"]})
         for total, st in zip(stats, table.stats):
@@ -435,8 +451,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--games", type=int, default=None,
                         help=f"games in all, over every seating (default {BAR_GAMES} with --bot, else 1)")
     parser.add_argument("--seed", type=int, default=1)
-    parser.add_argument("--start-level", default="2", help="both teams' starting level (2 to A)")
-    parser.add_argument("--deadline", type=float, default=DEADLINE_S, help="seconds per decision")
+    parser.add_argument("--start-level", default=BAR_START_LEVEL,
+                        help="both teams' starting level (2 to A; with --bot, any but 2 makes the run NOT READY)")
+    parser.add_argument("--deadline", type=float, default=DEADLINE_S,
+                        help=f"seconds per decision (default {DEADLINE_S:g}, the ladder's; with --bot, "
+                             "any other value makes the run NOT READY)")
     parser.add_argument("--record", type=Path, help="write each game's actions to DIR/game-N.jsonl")
     parser.add_argument("--report", choices=["text", "json"], default="text",
                         help="json: also write the results to --out")
@@ -460,7 +479,7 @@ def main(argv: list[str] | None = None) -> int:
             for shift, seating in enumerate(seatings(specs, both))]
     summary = summarize(specs, runs)
     if args.bot:
-        summary["verdict"] = verdict(summary, args.vs)
+        summary["verdict"] = verdict(summary, args.vs, start_level=args.start_level, deadline_s=args.deadline)
     for run in runs:
         if len(runs) > 1:
             print(f"Seating {run['shift'] + 1}: " + ", ".join(f"{s}={n}" for s, n in enumerate(run["names"])))

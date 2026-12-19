@@ -35,12 +35,22 @@ class Stop(Exception):
     """A problem the builder can fix; its message is the one line printed."""
 
 
+def _env_text(path: Path) -> str:
+    """The text of ``path``; ``Stop`` when it cannot be read as UTF-8."""
+    try:
+        return path.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        raise Stop(f"{path} is not a UTF-8 text file of KEY=value lines; fix it or move it aside.") from None
+    except OSError as exc:
+        raise Stop(f"Cannot read {path} ({exc.strerror or exc}); fix it or move it aside.") from None
+
+
 def read_env_file(path: Path) -> dict[str, str]:
     """``KEY=value`` lines from a ``.env`` file; comments and blanks skipped."""
     values: dict[str, str] = {}
     if not path.is_file():
         return values
-    for line in path.read_text().splitlines():
+    for line in _env_text(path).splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -54,7 +64,7 @@ def save_env(path: Path, values: dict[str, str]) -> None:
     keeping every other line. A new file is readable by its owner only."""
     kept = []
     if path.exists():
-        for line in path.read_text().splitlines():
+        for line in _env_text(path).splitlines():
             key = line.strip().removeprefix("export ").partition("=")[0].strip()
             if key not in values:
                 kept.append(line)
@@ -65,7 +75,11 @@ def save_env(path: Path, values: dict[str, str]) -> None:
 
 
 def main(bot: Bot, argv: list[str] | None = None) -> int:
-    file_env = read_env_file(Path(ENV_FILE))
+    try:
+        file_env = read_env_file(Path(ENV_FILE))
+    except Stop as exc:
+        print(exc, file=sys.stderr)
+        return 1
 
     def setting(name: str) -> str | None:
         return os.environ.get(name) or file_env.get(name) or None

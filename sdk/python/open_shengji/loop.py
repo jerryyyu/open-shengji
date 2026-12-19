@@ -12,8 +12,14 @@ games as the matchmaker seats the bot. Both keep the seat out of trouble:
 - ``409 stale_rev`` means the table moved on, so the view is fetched again;
 - ``422 illegal_action`` is answered with the fallback move while attempts
   are left;
-- a view with status ``paused`` (the server is resuming the game) is polled
-  again after a pause.
+- an action that a rate limit or backoff would delay past the decision's
+  deadline is dropped, and the loop fetches the next view (the server
+  autoplays that decision);
+- a pause (a view with status ``paused``, or ``503 ladder_paused`` from a
+  view or an action, however long it lasts) is waited out in the same game:
+  the loop backs off, fetches the current view afresh and asks the bot about
+  any pending decision again, even at the same ``rev``, since a resumed
+  table restarts that decision's clock.
 """
 
 from __future__ import annotations
@@ -26,7 +32,7 @@ from collections.abc import Callable
 from typing import Any
 
 from .bot import Bot, fallback
-from .client import Client, LadderError
+from .client import Client, LadderError, OutOfTime
 from .types import Action, View
 
 log = logging.getLogger("open_shengji")
@@ -34,6 +40,8 @@ log = logging.getLogger("open_shengji")
 MARGIN_S = 3.0
 # a declaration during the deal has no clock; the bot still gets one card's time
 DEAL_THINK_S = 1.5
+# between fresh views while a game is paused; the client's own retries of
+# each view come on top
 PAUSED_POLL_S = 5.0
 # /games/active allows one request per 2 s; a table's deal starts at once
 ACTIVE_POLL_S = 2.5
@@ -110,18 +118,29 @@ def _skip(view: View, action: Action) -> bool:
     return action["type"] == "pass" and view["phase"] == "declare" and not view["round"]["deal"]["final"]
 
 
-def _submit(client: Client, view: View, action: Action, not_after: float | None = None) -> None:
-    """Send one action; recover from the refusals a running bot can meet."""
+def _submit(client: Client, view: View, action: Action, not_after: float | None = None) -> bool:
+    """Send one action; recover from the refusals a running bot can meet.
+    False when the game is paused and the action may not have been taken."""
     game_id, rev = view["game_id"], view["rev"]
     for _ in range(3):
         try:
             result = client.act(game_id, rev, action, not_after=not_after)
+        except OutOfTime as exc:
+            if exc.last is not None and exc.last.code == "ladder_paused":
+                return False
+            log.warning("action at rev %d dropped: %s", rev, exc.message)
+            return True
         except LadderError as exc:
+            if exc.code == "ladder_paused":
+                return False
+            if exc.status == 429:  # the client's retries ran out; this decision is lost
+                log.warning("action at rev %d dropped: %s", rev, exc.message)
+                return True
             if exc.code == "bad_action" and exc.status == 400 and action != fallback(view):
                 log.warning("malformed action at rev %d; using fallback", rev)
                 action = fallback(view)
                 if _skip(view, action):
-                    return
+                    return True
                 continue
             if exc.code == "illegal_action" and exc.body.get("attempts_left", 0) > 0:
                 log.warning("illegal action %s: %s; sending the fallback move", action, exc.message)
@@ -129,11 +148,12 @@ def _submit(client: Client, view: View, action: Action, not_after: float | None 
                 continue
             if exc.code in ("stale_rev", "not_your_turn", "illegal_action", "game_over"):
                 log.info("action not taken (%s): %s", exc.code, exc.message)
-                return
+                return True
             raise
         if result.get("downgraded"):
             log.info("throw failed; played %s", result.get("played"))
-        return
+        return True
+    return True
 
 
 def play_game(client: Client, game_id: str, bot: Bot, *, margin_s: float = MARGIN_S,
@@ -149,40 +169,58 @@ def play_game(client: Client, game_id: str, bot: Bot, *, margin_s: float = MARGI
 def _play_game(client: Client, game_id: str, thinker: Thinker, margin_s: float,
                on_view: Callable[[View], None] | None) -> View:
     answered: set[tuple[int, str]] = set()
-    try:
-        view = client.view(game_id)
+    view: View | None = None
+    while True:
+        try:
+            # After a pause, ask afresh: the pending decision may keep its rev.
+            fresh = client.view(game_id) if view is None else client.view(game_id, after_rev=view["rev"])
+        except LadderError as exc:
+            if exc.code == "game_over":
+                view = {"game_id": game_id, "status": "finished", "decision": None}
+                break
+            if exc.code != "ladder_paused":
+                raise
+            _paused(answered, f"view refused: {exc.message}")
+            view = None
+            continue
+        view = fresh
         arrived = time.monotonic()
-        while view["status"] not in OVER:
-            if on_view is not None:
-                on_view(view)
-            if view["status"] == "paused":
-                time.sleep(PAUSED_POLL_S)
-                view = client.view(game_id)
-                arrived = time.monotonic()
-                continue
-            decision = view["decision"]
-            if decision is not None and (view["rev"], decision["type"]) not in answered:
-                answered.add((view["rev"], decision["type"]))
-                budget_s = _budget(view, margin_s)
-                if budget_s > 0:
-                    action, why = thinker.decide(view, budget_s)
-                else:
-                    action, why = fallback(view), f"only {decision['deadline_ms']} ms left on the view"
-                if why is not None:
-                    log.warning("fallback move at rev %d: %s", view["rev"], why)
-                if not _skip(view, action):
-                    deadline_ms = decision.get("deadline_ms")
-                    not_after = None if deadline_ms is None else arrived + deadline_ms / 1000 - SUBMIT_SLACK_S
-                    _submit(client, view, action, not_after)
-            view = client.view(game_id, after_rev=view["rev"])
-            arrived = time.monotonic()
-    except LadderError as exc:
-        if exc.code != "game_over":
-            raise
-        view = {"game_id": game_id, "status": "finished", "decision": None}
+        if view["status"] in OVER:
+            break
+        if on_view is not None:
+            on_view(view)
+        if view["status"] == "paused":
+            _paused(answered, "the game is paused")
+            view = None
+            continue
+        decision = view["decision"]
+        if decision is not None and (view["rev"], decision["type"]) not in answered:
+            answered.add((view["rev"], decision["type"]))
+            budget_s = _budget(view, margin_s)
+            if budget_s > 0:
+                action, why = thinker.decide(view, budget_s)
+            else:
+                action, why = fallback(view), f"only {decision['deadline_ms']} ms left on the view"
+            if why is not None:
+                log.warning("fallback move at rev %d: %s", view["rev"], why)
+            if not _skip(view, action):
+                deadline_ms = decision.get("deadline_ms")
+                not_after = None if deadline_ms is None else arrived + deadline_ms / 1000 - SUBMIT_SLACK_S
+                if not _submit(client, view, action, not_after):
+                    _paused(answered, f"action at rev {view['rev']} refused while paused")
+                    view = None
+    assert view is not None
     if on_view is not None:
         on_view(view)
     return view
+
+
+def _paused(answered: set[tuple[int, str]], why: str) -> None:
+    """Wait out part of a pause. Forgets the answered decisions, so a
+    decision still pending when the game resumes is decided again."""
+    log.warning("game paused (%s); asking again in %.0f s", why, PAUSED_POLL_S)
+    answered.clear()
+    time.sleep(PAUSED_POLL_S)
 
 
 def run(client: Client, bot: Bot, *, games: int | None = None, poll_s: float = ACTIVE_POLL_S,

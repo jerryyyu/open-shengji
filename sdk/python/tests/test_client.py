@@ -291,29 +291,16 @@ def test_retries_consume_slots_and_waits_overlap(monkeypatch, retry_after, expec
     assert starts == pytest.approx([0] * 5 + [expected])
 
 
-def test_rate_limit_waits_stop_at_the_deadline_and_long_waits_are_logged(monkeypatch, caplog):
+def test_long_waits_are_logged(monkeypatch, caplog):
     now = 0.0
-    slept = []
 
     def sleep(seconds):
         nonlocal now
-        slept.append(seconds)
         now += seconds
 
-    answers = [err(429, "rate_limited", retry_after=20), (200, {"ok": True}, {})]
+    answers = [err(429, "rate_limited", retry_after=600), (200, {"games": []}, {})]
     monkeypatch.setattr(transport, "time", SimpleNamespace(monotonic=lambda: now))
     client = Client("key", opener=FakeServer(lambda *_: answers.pop(0)), sleep=sleep)
-    client.act("g_1", 1, {"type": "pass"}, not_after=4.0)
-    assert slept == pytest.approx([4.0])
-
-    answers[:] = [err(429, "rate_limited", retry_after=20), (200, {"rev": 2}, {})]
-    slept.clear()
-    with caplog.at_level("WARNING", logger="open_shengji"):
-        client.view("g_1", after_rev=1)
-    assert slept == pytest.approx([transport.VIEW_MAX_SLEEP_S])
-    assert not caplog.records
-
-    answers[:] = [err(429, "rate_limited", retry_after=600), (200, {"games": []}, {})]
     with caplog.at_level("WARNING", logger="open_shengji"):
         client.active_games()
     assert "waiting 6" in caplog.text

@@ -6,7 +6,7 @@ import importlib.util
 import json
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 
@@ -179,6 +179,7 @@ def test_bot_mode_reports_json_and_exits_1_when_not_ready(tmp_path, capsys):
 def test_bot_mode_counts_games_over_both_seatings_and_can_be_ready(monkeypatch, capsys):
     monkeypatch.setattr(local, "BAR_GAMES", 2)
     monkeypatch.setattr(local, "BAR_OPPONENT", "random")
+    monkeypatch.setattr(local, "BAR_START_LEVEL", "A")
     rc = local.main(["--bot", "greedy", "--vs", "random", "--games", "2", "--start-level", "A"])
     out = capsys.readouterr().out
     assert rc == 0 and "\nREADY: won 100.0% of 2 games" in out
@@ -196,3 +197,72 @@ def test_a_deal_declaration_slower_than_the_live_budget_is_slow(monkeypatch):
     table = local.LocalTable(bots, ["r"] * 4, seed=1, game_no=0, start_level="A", deadline_s=30.0)
     table.play_round()
     assert sum(s.slow for s in table.stats) > 0
+
+
+class SlowWindowBot:
+    """Greedy, except that each final-window decision takes 28 s on the
+    runner's clock: under the live 30 s deadline, past the SDK's 27 s."""
+
+    clock: ClassVar[list[float]] = [0.0]
+
+    def __init__(self) -> None:
+        self.inner = local.load_bot("greedy")
+
+    def decide(self, view: dict[str, Any]) -> dict[str, Any]:
+        decision = view["decision"]
+        if decision["type"] == "declare" and decision["deadline_ms"] is not None:
+            SlowWindowBot.clock[0] += 28.0
+        return self.inner.decide(view)
+
+
+@pytest.fixture
+def slow_window(monkeypatch):
+    from types import ModuleType, SimpleNamespace
+
+    module = ModuleType("slow_window_bot")
+    module.SlowWindowBot = SlowWindowBot  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "slow_window_bot", module)
+    SlowWindowBot.clock[0] = 0.0
+    monkeypatch.setattr(local, "time", SimpleNamespace(perf_counter=lambda: SlowWindowBot.clock[0]))
+    monkeypatch.setattr(local, "BAR_GAMES", 2)
+    monkeypatch.setattr(local, "BAR_OPPONENT", "random")
+    monkeypatch.setattr(local, "BAR_START_LEVEL", "A", raising=False)
+    return "slow_window_bot:SlowWindowBot"
+
+
+@pytest.mark.parametrize("deadline", [None, "60"])
+def test_a_longer_local_deadline_cannot_certify_a_decision_live_play_cuts_off(slow_window, tmp_path, capsys,
+                                                                             deadline):
+    out = tmp_path / "report.json"
+    args = ["--bot", slow_window, "--vs", "random", "--games", "2", "--start-level", "A",
+            "--report", "json", "--out", str(out)]
+    rc = local.main(args + (["--deadline", deadline] if deadline else []))
+    text = capsys.readouterr().out
+    data = json.loads(out.read_text())
+    assert rc == 1 and "NOT READY" in text
+    assert data["sides"][0]["slow"] >= 2 and not data["verdict"]["ready"]
+    assert any("slow decisions" in r for r in data["verdict"]["reasons"])
+    assert data["verdict"]["run"]["deadline_s"] == float(deadline or 30)
+    if deadline:
+        assert any("60 s deadline" in r for r in data["verdict"]["reasons"])
+
+
+def test_custom_deadlines_still_time_exploratory_seat_runs(slow_window, capsys):
+    seats = f"{slow_window},random,{slow_window},random"
+    assert local.main(["--seats", seats, "--games", "1", "--start-level", "A", "--deadline", "60"]) == 0
+    text = capsys.readouterr().out
+    bot_row = next(line for line in text.splitlines() if line.startswith("0 "))
+    assert bot_row.split()[-3] == "0"  # the slow column: 28 s fits a 60 s deadline
+
+
+def test_a_custom_start_level_is_never_ready(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(local, "BAR_GAMES", 2)
+    monkeypatch.setattr(local, "BAR_OPPONENT", "random")
+    out = tmp_path / "report.json"
+    rc = local.main(["--bot", "greedy", "--vs", "random", "--games", "2", "--start-level", "A",
+                     "--report", "json", "--out", str(out)])
+    data = json.loads(out.read_text())
+    assert rc == 1 and data["sides"][0]["games_won"] == 2
+    assert data["verdict"]["reasons"] == ["games started at level A; the bar is full games from 2"]
+    assert data["verdict"]["run"]["start_level"] == "A" and data["verdict"]["bar"]["start_level"] == "2"
+    assert "NOT READY: games started at level A" in capsys.readouterr().out

@@ -8,6 +8,7 @@ import stat
 import pytest
 
 from open_shengji import Client, LadderError, cli
+from open_shengji.progress import Progress
 from test_client import FixedBot, err
 
 NAMES = ["Mine", "House Random", "House Standard", "Greedy"]
@@ -249,3 +250,57 @@ def test_a_view_the_progress_lines_cannot_read_does_not_stop_the_game(monkeypatc
     install(monkeypatch, tmp_path, ladder({"g_1": views}))
     assert cli.main(FixedBot({}), ["--games", "1"]) == 0
     assert "Game over" in capsys.readouterr().out
+
+
+def test_a_game_over_without_its_final_score_is_a_result_unknown():
+    # A lost last response: the active view was seen, then 410 game_over
+    # gave the loop a finished view with no match block.
+    lines = []
+    progress = Progress("https://example.test/api/ladder", lines.append, clock=lambda: 0.0)
+    active = game_view("g_1", 7, 3, games_won=(0, 0))
+    active["you"] = 3
+    progress.view(active)
+    line = progress.game_over({"game_id": "g_1", "status": "finished", "decision": None})
+    assert "result unknown" in line
+    assert "won" not in line and "lost" not in line
+    assert line.endswith("Replay: https://example.test/ladder/games/g_1")
+
+    # a finished view whose score is not decisive is no result either
+    progress.view(active)
+    assert "result unknown" in progress.game_over(game_view("g_1", 8, 3, phase="over", status="finished"))
+
+
+def test_a_complete_final_score_names_the_winner_for_either_team():
+    for you, outcome in ((3, "won"), (0, "lost")):
+        lines = []
+        progress = Progress("https://example.test/api/ladder", lines.append, clock=lambda: 0.0)
+        views = two_round_game("g_1")
+        for v in views:
+            v["you"] = you
+            progress.view(v)
+        assert progress.game_over(views[-1]).startswith(f"Game over: {outcome}. 2 rounds, ")
+
+
+def test_an_inferred_round_drops_the_rounds_won_count(monkeypatch, tmp_path, capsys):
+    views = two_round_game("g_1")
+    del views[1]  # round 1's end is inferred from the levels
+    install(monkeypatch, tmp_path, ladder({"g_1": views}))
+    assert cli.main(FixedBot({}), ["--games", "1"]) == 0
+    over = [line for line in capsys.readouterr().out.splitlines() if line.startswith("Game over")]
+    assert len(over) == 1 and over[0].startswith("Game over: lost. 2 rounds, in ")
+
+
+def test_an_unreadable_env_file_is_one_line_before_any_request(monkeypatch, tmp_path, capsys):
+    server, _ = install(monkeypatch, tmp_path, registered, key=None)
+    (tmp_path / ".env").write_bytes(b"OPEN_SHENGJI_KEY=\xff\n")
+    for args in (["--help"], ["--games", "1"], ["--register", "Ann", "--save-env"]):
+        assert cli.main(FixedBot({}), args) == 1
+        err_text = capsys.readouterr().err
+        assert err_text.count("\n") == 1 and ".env is not a UTF-8 text file" in err_text
+        assert "Traceback" not in err_text
+    other = tmp_path / "other.env"
+    other.write_bytes(b"\xff")
+    (tmp_path / ".env").unlink()
+    assert cli.main(FixedBot({}), ["--register", "Ann", "--save-env", str(other)]) == 1
+    assert "other.env is not a UTF-8 text file" in capsys.readouterr().err
+    assert server.calls == []

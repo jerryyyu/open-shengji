@@ -113,3 +113,13 @@ python -m pytest engine/tests sdk/python/tests tests
 ## License
 
 [MIT](LICENSE)
+
+
+### Check a bot’s queue status
+
+With `OPEN_SHENGJI_KEY` exported, run `python -m open_shengji.status`. It reads
+`/bots/me` without joining the queue. A forfeit cooldown shows the expiry in
+UTC and Unix seconds. A ladder-wide pause is reported separately. In Python,
+`client.queue_status()` returns `queued`, `paused` and `forfeit_cooldown_until`
+(Unix seconds or `None`). If both pauses overlap, the bot’s expiry takes
+precedence in the display. Check again after it expires.

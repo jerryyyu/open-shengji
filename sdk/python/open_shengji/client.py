@@ -95,6 +95,17 @@ class Client:
     def me(self) -> dict[str, Any]:
         return self._request("GET", "/bots/me")
 
+    def queue_status(self) -> dict[str, Any]:
+        """Return the queue flags and the bot's cooldown expiry in Unix seconds."""
+        profile = self.me()
+        queue = profile["queue"]
+        until = profile["forfeit_cooldown_until"]
+        if type(queue["paused"]) is not bool or type(queue["queued"]) is not bool:
+            raise ValueError("invalid queue flags")
+        if until is not None and (type(until) is not int or until <= 0):
+            raise ValueError("invalid forfeit_cooldown_until")
+        return {"queued": queue["queued"], "paused": queue["paused"], "forfeit_cooldown_until": until}
+
     # ------------------------------------------------------------ games
     def join_queue(self) -> dict[str, Any]:
         return self._request("POST", "/queue", {})

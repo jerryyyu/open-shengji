@@ -172,7 +172,8 @@ def play_game(client: Client, game_id: str, bot: Bot, *, margin_s: float = MARGI
 
 
 def run(client: Client, bot: Bot, *, games: int | None = None, poll_s: float = ACTIVE_POLL_S,
-        on_game_end: Callable[[View], Any] | None = None) -> None:
+        on_game_end: Callable[[View], Any] | None = None,
+        on_view: Callable[[View], None] | None = None) -> None:
     """Join the queue and play ``games`` games (forever when None).
 
     The bot leaves the queue as its last wanted game starts, so it is not
@@ -191,7 +192,7 @@ def run(client: Client, bot: Bot, *, games: int | None = None, poll_s: float = A
                 if games is not None and played >= games:
                     client.leave_queue()
                 log.info("playing game %s in seat %d", game["id"], game["seat"])
-                final = play_game(client, game["id"], bot)
+                final = play_game(client, game["id"], bot, on_view=on_view)
                 if on_game_end is not None:
                     on_game_end(final)
     finally:

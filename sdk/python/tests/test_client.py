@@ -7,10 +7,12 @@ import urllib.error
 import urllib.parse
 from collections.abc import Callable
 from email.message import Message
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+from open_shengji import client as transport
 from open_shengji import Client, LadderError, Retry, fallback, play_game
 from open_shengji.types import Action, View
 
@@ -234,3 +236,49 @@ def test_fallback_moves():
     bury = fallback(_view(1, {"type": "bury", "bury_count": 8}))
     assert bury == {"type": "bury", "cards": ["S2", "S3", "S4", "S6", "S7", "S8", "S9", "SJ"]}
     assert fallback(_view(1, PLAY)) == {"type": "play", "cards": ["S2"]}
+
+
+def test_view_and_action_windows_span_games_but_do_not_block_each_other(monkeypatch):
+    now = 0.0
+    starts = []
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    def handle(method, path, params, body):
+        starts.append(now)
+        return 200, {"rev": len(starts)}, {}
+
+    monkeypatch.setattr(transport, "time", SimpleNamespace(monotonic=lambda: now))
+    client = Client("key", opener=FakeServer(handle), sleep=sleep)
+    for i in range(10):
+        client.view("g_1", after_rev=i)
+    for i in range(6):
+        client.act("g_2", i, {"type": "pass"})
+    client.view("g_2")
+    sleep(5.0)
+    client.view("g_2", after_rev=1)
+    assert starts == pytest.approx([0] * 15 + [1.05, 2.05, 7.05])
+
+
+@pytest.mark.parametrize("retry_after, expected", [(0, 1.05), (3, 3.0)])
+def test_retries_consume_slots_and_waits_overlap(monkeypatch, retry_after, expected):
+    now = 0.0
+    starts = []
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    def handle(method, path, params, body):
+        starts.append(now)
+        if len(starts) == 5:
+            return err(429, "rate_limited", retry_after=retry_after)
+        return 200, {"ok": True}, {}
+
+    monkeypatch.setattr(transport, "time", SimpleNamespace(monotonic=lambda: now))
+    client = Client("key", opener=FakeServer(handle), sleep=sleep)
+    for rev in range(5):
+        client.act("g_1", rev, {"type": "pass"})
+    assert starts == pytest.approx([0] * 5 + [expected])

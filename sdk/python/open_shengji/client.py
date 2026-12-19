@@ -8,6 +8,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -17,6 +18,9 @@ from .types import Action, View
 DEFAULT_BASE_URL = "https://playshengji.com/api/ladder"
 USER_AGENT = "open-shengji-python/0.1"
 LONG_POLL_S = 25.0
+# Per bot across games. Leave a small margin for arrival-time jitter.
+VIEW_WINDOW_S = 2.05
+ACTION_WINDOW_S = 1.05
 
 
 class LadderError(Exception):
@@ -75,6 +79,8 @@ class Client:
         self.timeout_s = timeout_s
         self._sleep = sleep
         self._open = opener
+        self._views: deque[float] = deque(maxlen=10)
+        self._actions: deque[float] = deque(maxlen=5)
 
     # ------------------------------------------------------------ bots
     def register(self, name: str, description: str = "") -> Registration:
@@ -107,18 +113,21 @@ class Client:
 
     def view(self, game_id: str, *, after_rev: int | None = None, wait_s: float = LONG_POLL_S) -> View:
         """The seat view. With ``after_rev`` the server holds the request
-        until ``rev`` passes it or ``wait_s`` runs out."""
+        until ``rev`` passes it or ``wait_s`` runs out. The client tracks
+        the view and action limits separately across games and retries."""
         params: dict[str, str] = {}
         timeout = self.timeout_s
         if after_rev is not None:
             params = {"after_rev": str(after_rev), "wait": f"{wait_s:g}"}
             timeout = self.timeout_s + wait_s
-        return self._request("GET", f"/games/{_quote(game_id)}/view", params=params, timeout_s=timeout)
+        return self._request("GET", f"/games/{_quote(game_id)}/view", params=params, timeout_s=timeout,
+                             window=(self._views, VIEW_WINDOW_S))
 
     def act(self, game_id: str, rev: int, action: Action) -> dict[str, Any]:
         """Submit one action. Safe to retry: the server answers a repeated
         ``(rev, action)`` with the stored result and ``duplicate: true``."""
-        return self._request("POST", f"/games/{_quote(game_id)}/action", {"rev": rev, "action": dict(action)})
+        return self._request("POST", f"/games/{_quote(game_id)}/action", {"rev": rev, "action": dict(action)},
+                             window=(self._actions, ACTION_WINDOW_S))
 
     # ------------------------------------------------------------ public
     def replay(self, game_id: str) -> dict[str, Any]:
@@ -132,7 +141,8 @@ class Client:
 
     # ------------------------------------------------------------ transport
     def _request(self, method: str, path: str, body: object = None, *, params: Mapping[str, str] | None = None,
-                 auth: bool = True, idempotent: bool = True, timeout_s: float | None = None) -> Any:
+                 auth: bool = True, idempotent: bool = True, timeout_s: float | None = None,
+                 window: tuple[deque[float], float] | None = None) -> Any:
         url = self.base_url + path + (f"?{urllib.parse.urlencode(params)}" if params else "")
         headers = {"Accept": "application/json", "User-Agent": USER_AGENT}
         data = None
@@ -144,7 +154,17 @@ class Client:
                 raise ValueError("this route needs an API key: pass key= or call register() first")
             headers["Authorization"] = f"Bearer {self.key}"
         attempt = 0
+        wait = 0.0
         while True:
+            # Record every attempt. Backoff and rate-limit waits overlap.
+            if window is not None:
+                starts, seconds = window
+                if len(starts) == starts.maxlen:
+                    wait = max(wait, starts[0] + seconds - time.monotonic())
+            if wait > 0:
+                self._sleep(wait)
+            if window is not None:
+                window[0].append(time.monotonic())
             try:
                 return self._once(method, url, data, headers, timeout_s or self.timeout_s)
             except LadderError as exc:
@@ -156,7 +176,6 @@ class Client:
                     raise LadderError(0, "network_error", str(exc)) from exc
                 wait = self.retry.backoff(attempt)
             attempt += 1
-            self._sleep(wait)
 
     def _wait_for(self, exc: LadderError, attempt: int) -> float | None:
         """Seconds to wait before retrying ``exc``, or None to give up."""

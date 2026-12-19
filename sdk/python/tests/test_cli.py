@@ -31,12 +31,13 @@ def install(monkeypatch, tmp_path, handler, key="osj_private"):
 
 
 def game_view(game, rev, round_no, *, phase="play", status="active", levels=("2", "2"), result=None,
-              games_won=(0, 0)):
+              games_won=(0, 0), trump=None):
     return {"game_id": game, "rev": rev, "status": status, "phase": phase, "you": 0, "decision": None,
             "seats": [{"seat": s, "name": n, "team": s % 2, "house": n.startswith("House")}
                       for s, n in enumerate(NAMES)],
             "match": {"round_no": round_no, "levels": list(levels), "games_won": list(games_won)},
-            "round": {"hand": ["private-card"], "banker": 2, "trump": {"suit": "H", "rank": "2", "declarer": 2},
+            "round": {"hand": ["private-card"], "banker": 2,
+                      "trump": trump or {"suit": "H", "rank": "2", "declarer": 2},
                       "last_result": result}}
 
 
@@ -45,9 +46,9 @@ def two_round_game(game):
     last = {"winner_team": 1, "level_change": 1, "game_over": True}
     return [game_view(game, 1, 1),
             game_view(game, 2, 1, phase="round_end", levels=("4", "2"), result=first),
-            game_view(game, 3, 2, levels=("4", "2")),
+            game_view(game, 3, 2, levels=("4", "2"), trump={"suit": "S", "rank": "Q", "declarer": 1}),
             game_view(game, 4, 2, phase="over", status="finished", levels=("4", "3"), result=last,
-                      games_won=(0, 1))]
+                      games_won=(0, 1), trump={"suit": "S", "rank": "Q", "declarer": 1})]
 
 
 ME = {"bot": {"id": "b_mine", "name": "Mine"}, "rounds": 2, "partners": 1, "rank": None,
@@ -85,7 +86,7 @@ def test_play_prints_seating_rounds_and_game_summary(monkeypatch, tmp_path, caps
                         "Opponents: House Random, Greedy.")
     assert lines[2] == ("Round 1: won, +2 levels. Trump 2 hearts, banker House Standard (partner). "
                         "Levels: us 4, them 2.")
-    assert lines[3].startswith("Round 2: lost, them +1 level.")
+    assert lines[3].startswith("Round 2: lost, them +1 level. Trump Q spades,")
     assert lines[4].startswith("Game over: lost. 2 rounds, 1 won by your team, in ")
     assert lines[4].endswith("Replay: https://example.test/prefix/ladder/games/g_1")
     assert lines[5] == "Placement: 2 of 30 rounds, 1 of 3 partners."
@@ -239,3 +240,12 @@ def test_placement_line():
     assert cli.placement(done) == "Placement: 31 of 30 rounds, 3 of 3 partners; ranked at the next rating update."
     no_target = {"rank": None, "rounds": 5, "partners": 1, "placement_needed": {"rounds": 25, "partners": 2}}
     assert cli.placement(no_target) == "Placement: 5 rounds, 25 more needed, 1 partner, 2 more needed."
+
+
+def test_a_view_the_progress_lines_cannot_read_does_not_stop_the_game(monkeypatch, tmp_path, capsys):
+    views = two_round_game("g_1")
+    views[1]["round"]["last_result"] = {"unexpected": True}
+    del views[2]["seats"]
+    install(monkeypatch, tmp_path, ladder({"g_1": views}))
+    assert cli.main(FixedBot({}), ["--games", "1"]) == 0
+    assert "Game over" in capsys.readouterr().out

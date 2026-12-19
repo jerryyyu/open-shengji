@@ -208,8 +208,19 @@ def _play(bot: Bot, args: argparse.Namespace, key: str | None, say: Callable[[st
         if line:
             say(line)
 
-    run(client, bot, games=args.games, on_view=progress.view, on_game_end=ended, on_waiting=progress.waiting)
+    run(client, bot, games=args.games, on_view=_guarded(progress.view), on_game_end=_guarded(ended),
+        on_waiting=_guarded(progress.waiting))
     return 0
+
+
+def _guarded(fn: Callable[..., Any]) -> Callable[..., None]:
+    """``fn``, except that a failure to print progress never stops the game."""
+    def call(*args: Any) -> None:
+        try:
+            fn(*args)
+        except Exception:  # noqa: BLE001 - progress lines are optional; the seat's clock is not
+            logging.getLogger("open_shengji").debug("progress line failed", exc_info=True)
+    return call
 
 
 def placement(me: dict[str, Any]) -> str | None:

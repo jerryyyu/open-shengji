@@ -143,11 +143,11 @@ class Progress:
         self.rounds_won += won
         change = result["level_change"]
         gain = f"+{_plural(change, 'level')}" if change else "no level change"
-        outcome = f"won, {gain}" if won else f"lost, them {gain}"
+        outcome = f"won, {gain}" if won else (f"lost, them {gain}" if change else f"lost, {gain}")
         trump = rnd.get("trump") or {}
         suit = SUITS.get(trump.get("suit"), trump.get("suit"))
-        trump_text = f"trump {trump.get('rank')} {suit}" if trump else "trump unknown"
-        self.say(f"Round {number}: {outcome}. {trump_text.capitalize()}, banker {self._who(rnd.get('banker'))}. "
+        trump_text = f"Trump {trump.get('rank')} {suit}" if trump else "Trump unknown"
+        self.say(f"Round {number}: {outcome}. {trump_text}, banker {self._who(rnd.get('banker'))}. "
                  f"Levels: {self._levels(view)}.")
 
     def _round_unseen(self, number: int, before: View, after: View) -> None:

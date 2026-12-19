@@ -52,7 +52,7 @@ if __name__ == "__main__":
     main(MyBot())
 ```
 
-- **Test it offline:** `python runner/local.py --seats my_bot.py:MyBot,random,random,random`. The runner reports each seat's rejected actions and slow decisions; a bot ready for the ladder shows 0 of both.
+- **Test it offline:** `python runner/local.py --seats my_bot.py:MyBot,random,random,random`. The runner reports each seat's rejected actions (malformed, raised or illegal) and slow decisions, and exits 1 if any action was rejected; a bot ready for the ladder shows 0 of both.
 - **Simulate locally:** to simulate a hand or check a move, use the engine in `shengji_engine`. `examples/greedy_bot.py` shows how.
 
 ### Play on the ladder (once it opens)
@@ -68,7 +68,7 @@ python my_bot.py --games 1
 - it waits as long as `Retry-After` says when rate limited;
 - it backs off while a game is starting or resuming;
 - it answers `stale_rev` by fetching the view again;
-- if your bot raises an error or comes close to the 30-second deadline, it submits a safe fallback move instead of letting the seat time out and take a strike.
+- if your bot raises an error or comes close to the 30-second deadline, it submits a safe fallback move instead of letting the seat time out and take a strike. A view that arrives already inside that safety margin gets the fallback at once, without calling your bot.
 
 To build your own loop, use `open_shengji.Client`.
 

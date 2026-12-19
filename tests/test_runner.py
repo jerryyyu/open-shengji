@@ -64,3 +64,54 @@ def test_record_writes_actions(tmp_path):
                        str(tmp_path)]) == 0
     lines = (tmp_path / "game-0.jsonl").read_text().splitlines()
     assert any('"kind": "bury"' in line for line in lines)
+
+
+EMPTY_BOT = '''
+class EmptyBot:
+    """Passes every declaration and answers every bury and play with {}."""
+
+    def decide(self, view):
+        return {"type": "pass"} if view["decision"]["type"] == "declare" else {}
+'''
+
+
+def test_malformed_answers_fail_the_cli(tmp_path, capsys):
+    bot = tmp_path / "empty_bot.py"
+    bot.write_text(EMPTY_BOT)
+    seats = f"{bot}:EmptyBot,greedy,greedy,greedy"
+    assert local.main(["--seats", seats, "--seed", "1"]) == 1
+    row = next(line for line in capsys.readouterr().out.splitlines() if line.startswith("0 "))
+    rejected = int(row.split()[5])
+    assert rejected > 0
+
+
+class RaisingBot:
+    def decide(self, view: dict[str, Any]) -> dict[str, Any]:
+        raise RuntimeError("boom")
+
+
+class MalformedBot:
+    def decide(self, view: dict[str, Any]) -> dict[str, Any]:
+        return {}
+
+
+def test_every_malformed_answer_or_exception_is_rejected_exactly_once():
+    for bad in (RaisingBot(), MalformedBot()):
+        kinds: list[str] = []
+
+        class Spy:
+            def decide(self, view: dict[str, Any], bad: Any = bad, kinds: list[str] = kinds) -> dict[str, Any]:
+                kind = view["decision"]["type"]
+                if kind == "declare":
+                    kind += "/final" if view["round"]["deal"]["final"] else "/deal"
+                kinds.append(kind)
+                return bad.decide(view)
+
+        bots = [Spy(), local.load_bot("random"), local.load_bot("random"), local.load_bot("random")]
+        table = local.LocalTable(bots, ["bad", "r", "r", "r"], seed=1, game_no=0, start_level="K", deadline_s=30.0)
+        table.play()
+        st = table.stats[0]
+        assert {"declare/deal", "declare/final", "bury", "play"} <= set(kinds)
+        assert st.decisions == len(kinds) > 0
+        assert st.rejected == st.decisions
+        assert len(st.errors) == st.decisions

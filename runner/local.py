@@ -11,9 +11,10 @@ on the ladder.
 The table follows the server's order: the deal card by card (every seat
 holding a declaration is asked after each card), the final window from seat
 0, the burial, then every play. Views come from the same code the server
-uses. A rejected action (bad shape or illegal) is replaced by the ladder's
-autoplay and counted; a decision slower than the deadline is counted too.
-A bot ready for the ladder shows 0 of both.
+uses. A rejected action (bad shape, a bot exception or illegal) is replaced
+by the ladder's autoplay and counted once; a decision slower than the
+deadline is counted too. A bot ready for the ladder shows 0 of both, and any
+rejection makes the runner exit 1.
 """
 
 from __future__ import annotations
@@ -108,8 +109,9 @@ class LocalTable:
         return self.game.round
 
     def ask(self, seat: int, kind: str) -> tuple[dict[str, Any], Any]:
-        """The bot's answer to its current decision, checked for shape; a
-        malformed one is None."""
+        """The bot's answer to its current decision, checked for shape. A
+        malformed answer or a bot exception is rejected here, once, and comes
+        back as None, so callers reject only well-formed wrong answers."""
         if kind != "deal":
             self._clock = {seat}
         view = seat_view(self, seat)
@@ -121,7 +123,7 @@ class LocalTable:
             action = decode(raw)
         except Exception as exc:  # noqa: BLE001 - a bot's failure is counted, not fatal
             action = None
-            stats.errors.append(f"{type(exc).__name__}: {exc}")
+            self.reject(seat, f"{type(exc).__name__}: {exc}")
         took = time.perf_counter() - start
         stats.decisions += 1
         stats.think_s += took
@@ -169,7 +171,7 @@ class LocalTable:
                 rnd.declare(seat, list(action.cards))
                 self.log(seat, "declare", list(action.cards))
             else:
-                if action is None or action.type != "pass":
+                if action is not None and action.type != "pass":
                     self.reject(seat, f"not a pass or a declaration on offer: {action}")
                 rnd.pass_declare(seat)
                 self.log(seat, "pass", [], auto=action is None or action.type != "pass")

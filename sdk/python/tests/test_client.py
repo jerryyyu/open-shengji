@@ -182,6 +182,18 @@ def test_slow_bot_gets_the_fallback_before_the_deadline():
     assert script.actions == [(1, {"type": "play", "cards": ["S2"]})]
 
 
+def test_a_view_inside_the_margin_gets_the_fallback_without_asking_the_bot():
+    decision = {**PLAY, "deadline_ms": 100}
+    script = Script([_view(1, decision), _view(2, None, status="finished")])
+    client, _, _ = make_client(script)
+    bot = FixedBot({"type": "play", "cards": ["SA"]}, delay_s=2.0)
+    started = time.monotonic()
+    play_game(client, "g_1", bot)
+    assert time.monotonic() - started < 0.5
+    assert bot.seen == 0
+    assert script.actions == [(1, {"type": "play", "cards": ["S2"]})]
+
+
 def test_failing_bot_gets_the_fallback():
     script = Script([_view(1, PLAY), _view(2, None, status="finished")])
     client, _, _ = make_client(script)
@@ -211,7 +223,9 @@ def test_a_pass_during_the_deal_is_not_sent():
     deal["round"]["deal"]["final"] = False
     script = Script([deal, _view(2, None, status="finished")])
     client, _, _ = make_client(script)
-    play_game(client, "g_1", FixedBot({"type": "pass"}))
+    bot = FixedBot({"type": "pass"})
+    play_game(client, "g_1", bot)
+    assert bot.seen == 1
     assert script.actions == []
 
 

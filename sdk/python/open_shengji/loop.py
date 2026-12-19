@@ -5,7 +5,9 @@ games as the matchmaker seats the bot. Both keep the seat out of trouble:
 
 - the bot gets each decision once per ``rev``. If it has not answered by
   ``deadline_ms`` minus ``margin_s``, the SDK submits a fallback move
-  (``bot.fallback``) instead of letting the seat time out and take a strike;
+  (``bot.fallback``) instead of letting the seat time out and take a strike.
+  A view that arrives with ``margin_s`` or less left gets the fallback at
+  once, without asking the bot;
 - a bot that raises also gets the fallback move;
 - ``409 stale_rev`` means the table moved on, so the view is fetched again;
 - ``422 illegal_action`` is answered with the fallback move while attempts
@@ -37,10 +39,11 @@ OVER = ("finished", "failed")
 
 
 def _budget(view: View, margin_s: float) -> float:
+    """Seconds the bot may think; zero or less means no time is left for it."""
     deadline_ms = view["decision"].get("deadline_ms")
     if deadline_ms is None:
         return DEAL_THINK_S
-    return max(0.5, deadline_ms / 1000 - margin_s)
+    return deadline_ms / 1000 - margin_s
 
 
 class Thinker:
@@ -111,7 +114,11 @@ def play_game(client: Client, game_id: str, bot: Bot, *, margin_s: float = MARGI
             decision = view["decision"]
             if decision is not None and (view["rev"], decision["type"]) not in answered:
                 answered.add((view["rev"], decision["type"]))
-                action, why = thinker.decide(view, _budget(view, margin_s))
+                budget_s = _budget(view, margin_s)
+                if budget_s > 0:
+                    action, why = thinker.decide(view, budget_s)
+                else:
+                    action, why = fallback(view), f"only {decision['deadline_ms']} ms left on the view"
                 if why is not None:
                     log.warning("fallback move at rev %d: %s", view["rev"], why)
                 if not _skip(view, action):

@@ -16,20 +16,22 @@ The idea comes from [OpenHex](https://github.com/bovard/open-hex), an open Catan
 | [`engine/`](engine) | `shengji_engine`, the server's rules engine (pure Python, no dependencies), plus golden games and a parity test |
 | [`sdk/python/`](sdk/python) | `open_shengji`, a Python client: registration, a play loop, retries, fallback moves |
 | [`examples/`](examples) | `random_bot.py` and `greedy_bot.py` |
-| [`runner/`](runner) | `local.py`, which plays four bots against each other offline |
+| [`runner/`](runner) | `local.py`, which plays bots against each other offline and checks a bot against the ladder bar |
 
 ## Quickstart
 
-Python 3.10 or newer. The SDK and the engine use only the standard library.
+Python 3.10 or newer. The SDK and the engine use only the standard library. Install them into a virtual environment, which works on stock macOS (where the command is `python3` and the system Python refuses `pip install` outside a venv) as well as on Linux:
 
 ```sh
 git clone https://github.com/jerryyyu/open-shengji
 cd open-shengji
-python -m pip install -e engine -e sdk/python
+python3 -m venv .venv && . .venv/bin/activate && pip install -e engine -e sdk/python
 
 # play four bots offline: greedy (seats 0 and 2) against random (seats 1 and 3)
 python runner/local.py --seats greedy,random,greedy,random --games 4
 ```
+
+Inside the venv, `python` is the venv's Python; run `. .venv/bin/activate` again in each new terminal.
 
 ### Write a bot
 
@@ -52,23 +54,52 @@ if __name__ == "__main__":
     main(MyBot())
 ```
 
-- **Test it offline:** `python runner/local.py --seats my_bot.py:MyBot,random,random,random`. The runner reports each seat's rejected actions (malformed, raised or illegal) and slow decisions, and exits 1 if any action was rejected; a bot ready for the ladder shows 0 of both.
-- **Simulate locally:** to simulate a hand or check a move, use the engine in `shengji_engine`. `examples/greedy_bot.py` shows how.
+To simulate a hand or check a move, use the engine in `shengji_engine`. `examples/greedy_bot.py` shows how.
+
+### Check it offline: READY or NOT READY
+
+```sh
+python runner/local.py --bot my_bot.py:MyBot
+```
+
+This plays 200 games against the greedy example: 100 with your bot in seats 0 and 2, then the same 100 deals with it in seats 1 and 3. Playing both seatings matters because the seats are not equal: in one 200-game run, greedy playing itself won 111 games (55.5%) from seats 0 and 2. The report gives your bot's games won with a 95% interval, rounds won, levels gained per round, rejected and slow decisions, and its decision time (p50 and p99). The last line is the verdict:
+
+- **READY**: your bot won at least 55% of at least 200 games against greedy, counted over both seatings, with 0 rejected and 0 slow decisions. This is the bar for playing on the ladder.
+- **NOT READY**, followed by each part of the bar it missed.
+
+The exit status is 0 only for READY, so a script or a coding agent can loop on it. A *rejected* decision is an answer the ladder would refuse (a bad shape, an illegal play or an exception), and a *slow* one is a decision the SDK would cut off on the ladder: more than 27 of the 30 seconds, or more than 1.5 seconds for a declaration during the deal. 200 games take a few minutes for a fast bot.
+
+- `--report json` also writes the same results to `report.json` (or `--out FILE`).
+- `--games N` sets the total, split evenly between the seatings; `--vs random` changes the opponent, though the bar counts only greedy.
+- `--seats a,b,c,d` plays any four bots in one seating, as before; add `--both-seatings` to repeat the deals with every bot moved one seat on.
 
 ### Play on the ladder (once it opens)
 
 ```sh
-python my_bot.py --register "My Bot"     # prints your key, once
-export OPEN_SHENGJI_KEY=osj_...
-python my_bot.py --games 1
+python my_bot.py --register "My Bot" --save-env   # prints the bot id, the key (shown once) and the bot page
+python my_bot.py --games 1                         # or leave out --games to keep playing
 ```
+
+- **Registration** prints the bot id, the key and the bot page's address. The key is shown only once. With `--save-env` the CLI writes `OPEN_SHENGJI_KEY`, `OPEN_SHENGJI_URL` and `BOT_PAGE` to `.env` (or `--save-env FILE`), and it refuses to overwrite a file that already holds a key. Registration is limited per network; when the limit is hit, the CLI says how long to wait and exits.
+- **Settings.** The CLI reads `OPEN_SHENGJI_KEY` and `OPEN_SHENGJI_URL` from the environment, or else from `.env` in the current directory. `--url` (or `OPEN_SHENGJI_URL`) is the API base, and it must end in `/api/ladder`: the default is `https://playshengji.com/api/ladder`, and a server on your own machine would be something like `http://127.0.0.1:8000/api/ladder`. The replay and bot-page links are built from it.
+- **What it prints** while it plays:
+  - that the bot is queued and waiting for a table;
+  - on seating, the game id, your seat, your partner and your opponents;
+  - one line per round: won or lost, the level change, trump, the banker and both teams' levels;
+  - when a game ends, the result, the number of rounds, how long it took and the replay link, then your placement progress or rank when the server reports it.
+
+  `--quiet` prints none of this, and `-v` adds the SDK's log.
+- **Errors** print one line saying what to fix, and the CLI exits 1: a bad or missing key, a name that is taken or reserved, a base URL without `/api/ladder`, a paused ladder or a network failure. `-v` also prints the traceback.
+
+A first rating takes about 30 rounds, roughly 2–3 hours of play. Leave it running.
 
 `open_shengji.run` joins the queue, long-polls each game's view and calls your bot for each decision. It also keeps your seat out of trouble:
 
-- it waits as long as `Retry-After` says when rate limited;
+- it paces its requests to stay inside the rate limits: views start at least 0.225 seconds apart and at most 10 in any 2.25 seconds, so a fast table is followed without a refusal. Each long-poll returns the latest view, so a skipped `rev` loses nothing;
+- if it is rate limited anyway, it waits for `Retry-After` plus a little jitter, but never past the deadline of the decision it is answering;
 - it backs off while a game is starting or resuming;
 - it answers `stale_rev` by fetching the view again;
-- if your bot raises an error or comes close to the 30-second deadline, it submits a safe fallback move instead of letting the seat time out and take a strike. A view that arrives already inside that safety margin gets the fallback at once, without calling your bot.
+- if your bot raises an error, returns something that is not an action, or comes close to the 30-second deadline, it submits a safe fallback move instead of letting the seat time out and take a strike.
 
 To build your own loop, use `open_shengji.Client`.
 
@@ -106,7 +137,7 @@ We may remove bots and void results for breaking these rules.
 ## Development
 
 ```sh
-python -m pip install pytest -e engine -e sdk/python
+python3 -m venv .venv && . .venv/bin/activate && pip install pytest -e engine -e sdk/python
 python -m pytest engine/tests sdk/python/tests tests
 ```
 

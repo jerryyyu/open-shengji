@@ -90,7 +90,7 @@ def test_rate_limit_waits_for_retry_after():
     answers = [err(429, "rate_limited", retry_after=7), (200, {"games": []}, {})]
     client, server, slept = make_client(lambda m, p, q, b: answers.pop(0))
     client.active_games()
-    assert slept == [7.0]
+    assert len(slept) == 1 and 7.0 <= slept[0] <= 8.0
     assert len(server.calls) == 2
 
 
@@ -238,7 +238,7 @@ def test_fallback_moves():
     assert fallback(_view(1, PLAY)) == {"type": "play", "cards": ["S2"]}
 
 
-def test_view_and_action_windows_span_games_but_do_not_block_each_other(monkeypatch):
+def test_views_are_spread_and_actions_are_not_held_back_by_them(monkeypatch):
     now = 0.0
     starts = []
 
@@ -247,22 +247,28 @@ def test_view_and_action_windows_span_games_but_do_not_block_each_other(monkeypa
         now += seconds
 
     def handle(method, path, params, body):
-        starts.append(now)
+        starts.append((path.rsplit("/", 1)[1], now))
         return 200, {"rev": len(starts)}, {}
 
     monkeypatch.setattr(transport, "time", SimpleNamespace(monotonic=lambda: now))
     client = Client("key", opener=FakeServer(handle), sleep=sleep)
-    for i in range(10):
+    gap, window_a = transport.VIEW_GAP_S, transport.ACTION_WINDOW_S
+    for i in range(12):
         client.view("g_1", after_rev=i)
+    views = [t for kind, t in starts]
+    assert views == pytest.approx([i * gap for i in range(12)])
+    # 12 views fit no 2 s window more than 10 at a time, with room to spare
+    assert all(views[i + 10] - views[i] >= transport.VIEW_WINDOW_S for i in range(2))
+    t0 = now
     for i in range(6):
         client.act("g_2", i, {"type": "pass"})
-    client.view("g_2")
-    sleep(5.0)
-    client.view("g_2", after_rev=1)
-    assert starts == pytest.approx([0] * 15 + [1.05, 2.05, 7.05])
+    acts = [t for kind, t in starts if kind == "action"]
+    assert acts == pytest.approx([t0] * 5 + [t0 + window_a])
+    client.view("g_2")  # the gap since the last view has long passed
+    assert starts[-1][1] == pytest.approx(t0 + window_a)
 
 
-@pytest.mark.parametrize("retry_after, expected", [(0, 1.05), (3, 3.0)])
+@pytest.mark.parametrize("retry_after, expected", [(0, transport.ACTION_WINDOW_S), (3, 3.75)])
 def test_retries_consume_slots_and_waits_overlap(monkeypatch, retry_after, expected):
     now = 0.0
     starts = []
@@ -278,7 +284,36 @@ def test_retries_consume_slots_and_waits_overlap(monkeypatch, retry_after, expec
         return 200, {"ok": True}, {}
 
     monkeypatch.setattr(transport, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(transport.random, "uniform", lambda low, high: high)  # the most jitter
     client = Client("key", opener=FakeServer(handle), sleep=sleep)
     for rev in range(5):
         client.act("g_1", rev, {"type": "pass"})
     assert starts == pytest.approx([0] * 5 + [expected])
+
+
+def test_rate_limit_waits_stop_at_the_deadline_and_long_waits_are_logged(monkeypatch, caplog):
+    now = 0.0
+    slept = []
+
+    def sleep(seconds):
+        nonlocal now
+        slept.append(seconds)
+        now += seconds
+
+    answers = [err(429, "rate_limited", retry_after=20), (200, {"ok": True}, {})]
+    monkeypatch.setattr(transport, "time", SimpleNamespace(monotonic=lambda: now))
+    client = Client("key", opener=FakeServer(lambda *_: answers.pop(0)), sleep=sleep)
+    client.act("g_1", 1, {"type": "pass"}, not_after=4.0)
+    assert slept == pytest.approx([4.0])
+
+    answers[:] = [err(429, "rate_limited", retry_after=20), (200, {"rev": 2}, {})]
+    slept.clear()
+    with caplog.at_level("WARNING", logger="open_shengji"):
+        client.view("g_1", after_rev=1)
+    assert slept == pytest.approx([transport.VIEW_MAX_SLEEP_S])
+    assert not caplog.records
+
+    answers[:] = [err(429, "rate_limited", retry_after=600), (200, {"games": []}, {})]
+    with caplog.at_level("WARNING", logger="open_shengji"):
+        client.active_games()
+    assert "waiting 6" in caplog.text

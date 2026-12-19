@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import random
 import time
 import urllib.error
@@ -18,9 +19,22 @@ from .types import Action, View
 DEFAULT_BASE_URL = "https://playshengji.com/api/ladder"
 USER_AGENT = "open-shengji-python/0.1"
 LONG_POLL_S = 25.0
-# Per bot across games. Leave a small margin for arrival-time jitter.
-VIEW_WINDOW_S = 2.05
-ACTION_WINDOW_S = 1.05
+# The server allows 10 views per 2 s and 5 actions per 1 s per bot. The
+# client keeps each window about 10% longer, so requests that start inside
+# the limit still arrive inside it when network delay varies.
+VIEW_WINDOW_S = 2.25
+ACTION_WINDOW_S = 1.15
+# Views also start at least this far apart. Spreading them evenly, instead
+# of spending the window in a burst and then stalling for most of it, bounds
+# how long a newly opened decision waits for the next view.
+VIEW_GAP_S = VIEW_WINDOW_S / 10
+# A view request never sleeps longer than this at a time: a decision can open
+# while it waits, and that decision's clock is already running.
+VIEW_MAX_SLEEP_S = 2.5
+# a wait this long is logged, so a rate-limited step never looks hung
+NOTICE_WAIT_S = 5.0
+
+log = logging.getLogger("open_shengji")
 
 
 class LadderError(Exception):
@@ -113,21 +127,25 @@ class Client:
 
     def view(self, game_id: str, *, after_rev: int | None = None, wait_s: float = LONG_POLL_S) -> View:
         """The seat view. With ``after_rev`` the server holds the request
-        until ``rev`` passes it or ``wait_s`` runs out. The client tracks
-        the view and action limits separately across games and retries."""
+        until ``rev`` passes it or ``wait_s`` runs out. The client paces
+        view and action requests separately, across games and retries, to
+        stay inside the server's limits."""
         params: dict[str, str] = {}
         timeout = self.timeout_s
         if after_rev is not None:
             params = {"after_rev": str(after_rev), "wait": f"{wait_s:g}"}
             timeout = self.timeout_s + wait_s
         return self._request("GET", f"/games/{_quote(game_id)}/view", params=params, timeout_s=timeout,
-                             window=(self._views, VIEW_WINDOW_S))
+                             window=(self._views, VIEW_WINDOW_S, VIEW_GAP_S), max_sleep_s=VIEW_MAX_SLEEP_S)
 
-    def act(self, game_id: str, rev: int, action: Action) -> dict[str, Any]:
+    def act(self, game_id: str, rev: int, action: Action, *, not_after: float | None = None) -> dict[str, Any]:
         """Submit one action. Safe to retry: the server answers a repeated
-        ``(rev, action)`` with the stored result and ``duplicate: true``."""
+        ``(rev, action)`` with the stored result and ``duplicate: true``.
+        ``not_after`` is a ``time.monotonic()`` instant: waits before a
+        retry end by then, so a rate limit cannot carry the action past the
+        decision's deadline."""
         return self._request("POST", f"/games/{_quote(game_id)}/action", {"rev": rev, "action": dict(action)},
-                             window=(self._actions, ACTION_WINDOW_S))
+                             window=(self._actions, ACTION_WINDOW_S, 0.0), not_after=not_after)
 
     # ------------------------------------------------------------ public
     def replay(self, game_id: str) -> dict[str, Any]:
@@ -142,7 +160,8 @@ class Client:
     # ------------------------------------------------------------ transport
     def _request(self, method: str, path: str, body: object = None, *, params: Mapping[str, str] | None = None,
                  auth: bool = True, idempotent: bool = True, timeout_s: float | None = None,
-                 window: tuple[deque[float], float] | None = None) -> Any:
+                 window: tuple[deque[float], float, float] | None = None, max_sleep_s: float | None = None,
+                 not_after: float | None = None) -> Any:
         url = self.base_url + path + (f"?{urllib.parse.urlencode(params)}" if params else "")
         headers = {"Accept": "application/json", "User-Agent": USER_AGENT}
         data = None
@@ -158,9 +177,17 @@ class Client:
         while True:
             # Record every attempt. Backoff and rate-limit waits overlap.
             if window is not None:
-                starts, seconds = window
+                starts, seconds, gap = window
                 if len(starts) == starts.maxlen:
                     wait = max(wait, starts[0] + seconds - time.monotonic())
+                if starts and gap:
+                    wait = max(wait, starts[-1] + gap - time.monotonic())
+            if max_sleep_s is not None:
+                wait = min(wait, max_sleep_s)
+            if not_after is not None:
+                wait = min(wait, not_after - time.monotonic())
+            if wait >= NOTICE_WAIT_S:
+                log.warning("%s %s: waiting %.0f s before retrying (attempt %d)", method, path, wait, attempt + 1)
             if wait > 0:
                 self._sleep(wait)
             if window is not None:
@@ -182,7 +209,10 @@ class Client:
         if attempt + 1 >= self.retry.attempts:
             return None
         if exc.status == 429:
-            return exc.retry_after if exc.retry_after is not None else self.retry.backoff(attempt)
+            if exc.retry_after is None:
+                return self.retry.backoff(attempt)
+            # A little jitter, so bots refused together do not retry together.
+            return exc.retry_after + random.uniform(0, min(1.0, exc.retry_after / 4))
         if exc.code == "ladder_paused" or exc.status in (502, 504):
             return self.retry.backoff(attempt)
         return None

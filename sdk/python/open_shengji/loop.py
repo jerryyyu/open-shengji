@@ -35,7 +35,10 @@ MARGIN_S = 3.0
 # a declaration during the deal has no clock; the bot still gets one card's time
 DEAL_THINK_S = 1.5
 PAUSED_POLL_S = 5.0
-ACTIVE_POLL_S = 10.0
+# /games/active allows one request per 2 s; a table's deal starts at once
+ACTIVE_POLL_S = 2.5
+# a rate-limited action stops waiting this long before its deadline
+SUBMIT_SLACK_S = 0.25
 OVER = ("finished", "failed")
 
 
@@ -107,12 +110,12 @@ def _skip(view: View, action: Action) -> bool:
     return action["type"] == "pass" and view["phase"] == "declare" and not view["round"]["deal"]["final"]
 
 
-def _submit(client: Client, view: View, action: Action) -> None:
+def _submit(client: Client, view: View, action: Action, not_after: float | None = None) -> None:
     """Send one action; recover from the refusals a running bot can meet."""
     game_id, rev = view["game_id"], view["rev"]
     for _ in range(3):
         try:
-            result = client.act(game_id, rev, action)
+            result = client.act(game_id, rev, action, not_after=not_after)
         except LadderError as exc:
             if exc.code == "bad_action" and exc.status == 400 and action != fallback(view):
                 log.warning("malformed action at rev %d; using fallback", rev)
@@ -148,12 +151,14 @@ def _play_game(client: Client, game_id: str, thinker: Thinker, margin_s: float,
     answered: set[tuple[int, str]] = set()
     try:
         view = client.view(game_id)
+        arrived = time.monotonic()
         while view["status"] not in OVER:
             if on_view is not None:
                 on_view(view)
             if view["status"] == "paused":
                 time.sleep(PAUSED_POLL_S)
                 view = client.view(game_id)
+                arrived = time.monotonic()
                 continue
             decision = view["decision"]
             if decision is not None and (view["rev"], decision["type"]) not in answered:
@@ -166,8 +171,11 @@ def _play_game(client: Client, game_id: str, thinker: Thinker, margin_s: float,
                 if why is not None:
                     log.warning("fallback move at rev %d: %s", view["rev"], why)
                 if not _skip(view, action):
-                    _submit(client, view, action)
+                    deadline_ms = decision.get("deadline_ms")
+                    not_after = None if deadline_ms is None else arrived + deadline_ms / 1000 - SUBMIT_SLACK_S
+                    _submit(client, view, action, not_after)
             view = client.view(game_id, after_rev=view["rev"])
+            arrived = time.monotonic()
     except LadderError as exc:
         if exc.code != "game_over":
             raise
@@ -179,13 +187,16 @@ def _play_game(client: Client, game_id: str, thinker: Thinker, margin_s: float,
 
 def run(client: Client, bot: Bot, *, games: int | None = None, poll_s: float = ACTIVE_POLL_S,
         on_game_end: Callable[[View], Any] | None = None,
-        on_view: Callable[[View], None] | None = None) -> None:
+        on_view: Callable[[View], None] | None = None,
+        on_waiting: Callable[[], Any] | None = None) -> None:
     """Join the queue and play ``games`` games (forever when None).
 
     The bot leaves the queue as its last wanted game starts, so it is not
     seated again (a seat left empty would be autoplayed and struck).
+    ``on_waiting`` is called each time the bot starts waiting for a table.
     """
     client.join_queue()
+    waiting = False
     # A timed-out call may still be running when the next game starts.
     # Keep its worker and busy flag, but reset answered revisions per game.
     thinker = Thinker(bot)
@@ -194,8 +205,12 @@ def run(client: Client, bot: Bot, *, games: int | None = None, poll_s: float = A
         while games is None or played < games:
             live = [g for g in client.active_games() if g["status"] not in OVER]
             if not live:
+                if not waiting and on_waiting is not None:
+                    on_waiting()
+                waiting = True
                 time.sleep(poll_s)
                 continue
+            waiting = False
             for game in live:
                 played += 1
                 if games is not None and played >= games:

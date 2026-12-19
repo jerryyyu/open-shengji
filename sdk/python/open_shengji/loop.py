@@ -137,6 +137,14 @@ def play_game(client: Client, game_id: str, bot: Bot, *, margin_s: float = MARGI
               on_view: Callable[[View], None] | None = None) -> View:
     """Play ``game_id`` until it ends; returns the last view."""
     thinker = Thinker(bot)
+    try:
+        return _play_game(client, game_id, thinker, margin_s, on_view)
+    finally:
+        thinker.close()
+
+
+def _play_game(client: Client, game_id: str, thinker: Thinker, margin_s: float,
+               on_view: Callable[[View], None] | None) -> View:
     answered: set[tuple[int, str]] = set()
     try:
         view = client.view(game_id)
@@ -164,8 +172,6 @@ def play_game(client: Client, game_id: str, bot: Bot, *, margin_s: float = MARGI
         if exc.code != "game_over":
             raise
         view = {"game_id": game_id, "status": "finished", "decision": None}
-    finally:
-        thinker.close()
     if on_view is not None:
         on_view(view)
     return view
@@ -180,6 +186,9 @@ def run(client: Client, bot: Bot, *, games: int | None = None, poll_s: float = A
     seated again (a seat left empty would be autoplayed and struck).
     """
     client.join_queue()
+    # A timed-out call may still be running when the next game starts.
+    # Keep its worker and busy flag, but reset answered revisions per game.
+    thinker = Thinker(bot)
     played = 0
     try:
         while games is None or played < games:
@@ -192,9 +201,10 @@ def run(client: Client, bot: Bot, *, games: int | None = None, poll_s: float = A
                 if games is not None and played >= games:
                     client.leave_queue()
                 log.info("playing game %s in seat %d", game["id"], game["seat"])
-                final = play_game(client, game["id"], bot, on_view=on_view)
+                final = _play_game(client, game["id"], thinker, MARGIN_S, on_view)
                 if on_game_end is not None:
                     on_game_end(final)
     finally:
+        thinker.close()
         if games is None or played < games:
             client.leave_queue()

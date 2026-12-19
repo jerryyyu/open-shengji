@@ -27,6 +27,7 @@ import json
 import random
 import sys
 import time
+import uuid
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -59,11 +60,19 @@ def load_bot(spec: str) -> Bot:
     if not where or not name:
         raise SystemExit(f"bad seat {spec!r}: use random, greedy, file.py:Class or module:Class")
     if where.endswith(".py"):
-        loaded = importlib.util.spec_from_file_location(Path(where).stem, where)
+        # Annotation resolution looks up the defining module, including
+        # while dataclass decorators run. Each seat gets a fresh namespace.
+        module_name = f"_shengji_bot_{uuid.uuid4().hex}"
+        loaded = importlib.util.spec_from_file_location(module_name, where)
         if loaded is None or loaded.loader is None:
             raise SystemExit(f"cannot load {where}")
         module = importlib.util.module_from_spec(loaded)
-        loaded.loader.exec_module(module)
+        sys.modules[module_name] = module
+        try:
+            loaded.loader.exec_module(module)
+        except BaseException:
+            sys.modules.pop(module_name, None)
+            raise
     else:
         module = importlib.import_module(where)
     return getattr(module, name)()

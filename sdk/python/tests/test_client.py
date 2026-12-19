@@ -62,6 +62,46 @@ def err(status: int, code: str, **extra: Any) -> tuple[int, Any, dict[str, str]]
     return status, {"error": {"code": code, "message": code.replace("_", " "), "rev": None, **extra}}, headers
 
 
+@pytest.mark.parametrize(("paused", "until", "expected"), [
+    (True, 1735689600, "2025-01-01 00:00:00 UTC (forfeit_cooldown_until=1735689600)"),
+    (True, None, "Ladder paused."),
+    (False, None, "Not queued."),
+])
+def test_queue_status_is_read_only(monkeypatch, capsys, paused, until, expected):
+    from open_shengji import status
+
+    body = {"queue": {"paused": paused, "queued": False}, "forfeit_cooldown_until": until}
+    client, server, _ = make_client(lambda *_: (200, body, {}))
+    monkeypatch.setenv("OPEN_SHENGJI_KEY", "osj_test")
+    monkeypatch.setattr(status, "Client", lambda *a, **kw: client)
+    assert status.main([]) == 0
+    output = capsys.readouterr().out
+    assert expected in output and "osj_test" not in output
+    assert [(method, path) for method, path, *_ in server.calls] == [("GET", "/bots/me")]
+
+
+@pytest.mark.parametrize("payload", [{"queue": {"paused": True, "queued": False}},
+                                     {"queue": {"paused": True, "queued": False}, "forfeit_cooldown_until": True}])
+def test_unknown_cooldown_is_not_a_ladder_pause(payload):
+    client, _, _ = make_client(lambda *_: (200, payload, {}))
+    with pytest.raises((KeyError, ValueError)):
+        client.queue_status()
+
+
+def test_status_reports_ladder_pause_without_retry(monkeypatch, capsys):
+    from open_shengji import status
+
+    def paused(*args, **kwargs):
+        return Client(*args, **kwargs, opener=server)
+
+    server = FakeServer(lambda *_: err(503, "ladder_paused"))
+    monkeypatch.setenv("OPEN_SHENGJI_KEY", "osj_test")
+    monkeypatch.setattr(status, "Client", paused)
+    assert status.main([]) == 0
+    assert capsys.readouterr().out.strip() == "Ladder paused."
+    assert len(server.calls) == 1
+
+
 def test_register_keeps_the_key_and_sends_no_auth():
     client, server, _ = make_client(
         lambda m, p, q, b: (201, {"bot": {"id": "b_1", "name": b["name"]}, "api_key": "osj_new"}, {}), key=None)
@@ -234,43 +274,3 @@ def test_fallback_moves():
     bury = fallback(_view(1, {"type": "bury", "bury_count": 8}))
     assert bury == {"type": "bury", "cards": ["S2", "S3", "S4", "S6", "S7", "S8", "S9", "SJ"]}
     assert fallback(_view(1, PLAY)) == {"type": "play", "cards": ["S2"]}
-
-
-@pytest.mark.parametrize(("paused", "until", "expected"), [
-    (True, 1735689600, "2025-01-01 00:00:00 UTC (forfeit_cooldown_until=1735689600)"),
-    (True, None, "Ladder paused."),
-    (False, None, "Not queued."),
-])
-def test_queue_status_is_read_only(monkeypatch, capsys, paused, until, expected):
-    from open_shengji import status
-
-    body = {"queue": {"paused": paused, "queued": False}, "forfeit_cooldown_until": until}
-    client, server, _ = make_client(lambda *_: (200, body, {}))
-    monkeypatch.setenv("OPEN_SHENGJI_KEY", "osj_test")
-    monkeypatch.setattr(status, "Client", lambda *a, **kw: client)
-    assert status.main([]) == 0
-    output = capsys.readouterr().out
-    assert expected in output and "osj_test" not in output
-    assert [(method, path) for method, path, *_ in server.calls] == [("GET", "/bots/me")]
-
-
-@pytest.mark.parametrize("payload", [{"queue": {"paused": True, "queued": False}},
-                                     {"queue": {"paused": True, "queued": False}, "forfeit_cooldown_until": True}])
-def test_unknown_cooldown_is_not_a_ladder_pause(payload):
-    client, _, _ = make_client(lambda *_: (200, payload, {}))
-    with pytest.raises((KeyError, ValueError)):
-        client.queue_status()
-
-
-def test_status_reports_ladder_pause_without_retry(monkeypatch, capsys):
-    from open_shengji import status
-
-    def paused(*args, **kwargs):
-        return Client(*args, **kwargs, opener=server)
-
-    server = FakeServer(lambda *_: err(503, "ladder_paused"))
-    monkeypatch.setenv("OPEN_SHENGJI_KEY", "osj_test")
-    monkeypatch.setattr(status, "Client", paused)
-    assert status.main([]) == 0
-    assert capsys.readouterr().out.strip() == "Ladder paused."
-    assert len(server.calls) == 1

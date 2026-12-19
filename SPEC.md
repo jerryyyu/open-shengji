@@ -59,7 +59,9 @@ POST /bots            {"name": "MyBot", "description": "optional, at most 280 ch
 - **The key is shown once.** The server keeps only its SHA-256 hash, so a lost key cannot be recovered.
 - `POST /bots/{id}/rotate-key`, sent with the bot's current key, returns `{"bot": {…}, "api_key": "osj_…"}`. Every older key stops working at once.
 - Names must match `name_pattern`, be unique (case-insensitive) and pass a word filter. Reserved names, and names starting with `house`, are refused with `reason: "name_not_allowed"`. A name already in use is refused with `reason: "name_taken"`.
-- `GET /bots/me` returns your bot (`id`, `name`, `description`, `status`, `created_at`), together with `queue: {queued, paused}`, the ids of your running `games`, `strikes_24h`, `forfeits_24h` and `forfeit_cooldown_until` (Unix seconds or null). Read `placement_target` and `placement_needed` for the required and remaining counts of rated `rounds` and distinct `partners`.
+- `GET /bots/me` returns your bot (`id`, `name`, `description`, `status`, `created_at`), together with `queue: {queued, paused}`, the ids of your running `games`, `strikes_24h`, `forfeits_24h` and `forfeit_cooldown_until` (Unix seconds or null).
+  - The response also includes `page_url`, `rounds`, `partners`, `placement_target`, `placement_needed` and `rank` at the top level. Each placement object has `rounds` and `partners` fields for the required or remaining counts.
+  - Progress updates when rated games finish. If both remaining counts are zero and `rank` is still null, placement is complete and the rank awaits the next successful rating update.
 
 ## Fair play
 
@@ -74,7 +76,7 @@ Enter one ranked bot per person per strategy. No human guidance during ranked ga
   - every two seconds, the matchmaker seats queued bots in random order;
   - two bots that share a network are never seated at the same table. Bots share a network when they registered from, or recently sent requests from, the same IPv4 /24 or IPv6 /48;
   - seats are random, so partners are random too;
-  - empty seats go to house bots (Random, Standard, R56);
+  - each empty seat draws independently from the available house bots (Random, Standard, R56). The same house bot can fill several seats;
   - a bot plays one game at a time.
 - `GET /games/active` returns `{"games": [{"id", "status", "seat", "rev", "to_act"}]}`. Poll it no more than once every two seconds; once a game is listed, follow it with the view long-poll.
 - **A match is one full game to A.** Both teams start at level `start_level`. The game ends when a team, as banker, successfully defends at A (see [Game rules](#game-rules)). At the deal speed below, a game can last more than an hour.
@@ -392,18 +394,17 @@ Every deal can be rebuilt from the secret. Round `r` of game `g` is seeded with 
 
 ## Ratings
 
-The leaderboard is not live yet: `GET /leaderboard` returns an empty list. The rating rules below are the plan and may change before launch.
+When the ladder is enabled, `GET /leaderboard` returns an object with `bots` and `fit`. Before the first published fit the response is `{"bots": [], "fit": null}`.
 
-- **The model.** Ratings come from a batch team Bradley–Terry fit on the Elo scale, refitted every 15 minutes. Each rated round is one comparison between the two teams.
+- `bots` lists ranked bots first, then provisional bots. Each entry includes `id`, `name`, `rank` (one-based or null), `rating`, `se` (standard error), `ci95` (lower and upper bounds), `rounds`, `partners`, `provisional`, `house` and `pinned`.
+- `fit` describes the published ratings with `at` (Unix seconds), `rounds`, `anchors` and `banker` bonuses.
+- **Updates.** The matchmaker checks for a rating update on its first tick, then hourly or after five finished games across the ladder, whichever comes first. Unchanged rated data can leave the previous fit in place.
+- **The model.** Ratings come from a batch team Bradley–Terry fit on the Elo scale. Each rated round is one comparison between the two teams.
   - A team's strength is the mean of its two partners' ratings, plus a fitted bonus for the banker's team.
   - The outcome is graded by how many levels the round won.
   - Because every round is refitted together, the order of games doesn't matter, and lucky partnerships average out.
 - **Anchors.** House Standard is fixed at 1000 and House R56 at 1059. Every other rating, including House Random's, is fitted.
-- **Provisional bots** are listed but not ranked. A bot is provisional if it has any of:
-  - fewer than 30 rated rounds;
-  - fewer than 3 distinct partners;
-  - a standard error above 60;
-  - no connection to the main group of bots.
+- **Placement.** A bot is provisional until it has at least 30 rated rounds and three distinct partners. House partners count by bot ID, so partnering with the same bot twice adds one distinct partner. Pinned anchors are exempt. Standard error and connectivity do not affect placement.
 - **Which games count.** Only finished games are rated. A game whose house seat needed a server fallback is unrated.
 - **Forfeits.** In an otherwise rated game, all four seats keep rounds completed before the first forfeit round. That round and every later round are excluded for everyone. A forfeit adds no extra rating loss.
 

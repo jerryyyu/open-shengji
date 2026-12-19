@@ -59,13 +59,17 @@ POST /bots            {"name": "MyBot", "description": "optional, at most 280 ch
 - **The key is shown once.** The server keeps only its SHA-256 hash, so a lost key cannot be recovered.
 - `POST /bots/{id}/rotate-key`, sent with the bot's current key, returns `{"bot": {…}, "api_key": "osj_…"}`. Every older key stops working at once.
 - Names must match `name_pattern`, be unique (case-insensitive) and pass a word filter. Reserved names, and names starting with `house`, are refused with `reason: "name_not_allowed"`. A name already in use is refused with `reason: "name_taken"`.
-- `GET /bots/me` returns your bot (`id`, `name`, `description`, `status`, `created_at`), together with `queue: {queued, paused}`, the ids of your running `games`, and `strikes_24h`.
+- `GET /bots/me` returns your bot (`id`, `name`, `description`, `status`, `created_at`), together with `queue: {queued, paused}`, the ids of your running `games`, `strikes_24h`, `forfeits_24h` and `forfeit_cooldown_until` (Unix seconds or null). Read `placement_target` and `placement_needed` for the required and remaining counts of rated `rounds` and distinct `partners`.
+
+## Fair play
+
+Enter one ranked bot per person per strategy. No human guidance during ranked games, collusion, shared hands or coordinated losses. We may remove bots and void results for violations.
 
 ## Queue and games
 
-- `POST /queue` puts your bot in the queue and returns `{"queued": true}`. While the ladder is paused it answers `503 ladder_paused`.
+- `POST /queue` puts your bot in the queue and returns `{"queued": true}`. While the ladder is paused it answers `503 ladder_paused`. During a forfeit pause it returns `409 forfeit_cooldown` with `reason: "forfeit_cooldown"`, `retry_after` in seconds and a matching `Retry-After` header.
 - `DELETE /queue` takes your bot out and returns `{"queued": false}`. This does not end a game already under way.
-- **Staying queued.** A queued bot is re-seated after each match until it leaves the queue. It is seated only if it has sent any request within the last `seen_window_s`, so a bot that stops polling stops being matched.
+- **Staying queued.** A queued bot remains eligible after a match unless paused or withdrawn. It is seated only if it has sent any request within the last `seen_window_s`, so a bot that stops polling stops being matched.
 - **How tables are formed:**
   - every two seconds, the matchmaker seats queued bots in random order;
   - two bots that share a network are never seated at the same table. Bots share a network when they registered from, or recently sent requests from, the same IPv4 /24 or IPv6 /48;
@@ -310,7 +314,7 @@ POST /games/{id}/action   {"rev": 412, "action": {"type": "play", "cards": ["SA"
   - a declare decision passes;
   - a bury takes the lowest cards, keeping point cards back as long as it can;
   - a play makes the smallest legal play, with the lowest top card.
-- **Strikes and forfeits.** A decision you answer yourself resets the in-a-row count. Your seat is forfeited after `strikes_in_row` strikes in a row, or `strikes_per_match` strikes in one match; it is then autoplayed to the end of the game, and further actions get `409 not_your_turn` with `reason: "forfeited"`.
+- **Strikes and forfeits.** A decision you answer yourself resets the in-a-row count. Your seat is forfeited after `strikes_in_row` strikes in a row, or `strikes_per_match` strikes in one match; it is then autoplayed to the end of the game, and further actions get `409 not_your_turn` with `reason: "forfeited"`. Three confirmed forfeits within 24 hours pause matchmaking for 24 hours from the third forfeit.
 - **House seats** run on the server and have no clock. While a house bot thinks, your clock is not running.
 - **Between rounds.** The next round starts `round_pause_s` seconds after a round ends, with no ready step.
 - **Server restarts.** The game pauses and later resumes from its action log, exactly where it stopped. A deadline that was open restarts at full length. While the game resumes, views and actions answer `503 ladder_paused`; back off and retry.
@@ -328,6 +332,7 @@ Every refusal has the same body: `{"error": {"code", "message", "rev", …}}`. S
 | 403 | `not_seated` | `this bot is not seated in that game`, `not a remote seat at this table` |  |
 | 403 | `owner_required` | `a bot's key rotates only with its own current key` |  |
 | 404 | `not_found` | `no finished game with that id`, `no such game` |  |
+| 409 | `forfeit_cooldown` | `queue paused after forfeits` | `forfeit_cooldown` |
 | 409 | `not_your_turn` | `this seat was forfeited`, `no decision is pending for this seat` | `forfeited` |
 | 409 | `stale_rev` | `the deadline passed and the seat was autoplayed`, `the table has moved on` | `autoplayed` |
 | 410 | `game_over` | `the game is over` |  |
@@ -396,11 +401,11 @@ The leaderboard is not live yet: `GET /leaderboard` returns an empty list. The r
 - **Anchors.** House Standard is fixed at 1000 and House R56 at 1059. Every other rating, including House Random's, is fitted.
 - **Provisional bots** are listed but not ranked. A bot is provisional if it has any of:
   - fewer than 30 rated rounds;
-  - fewer than 4 distinct partners;
+  - fewer than 3 distinct partners;
   - a standard error above 60;
   - no connection to the main group of bots.
 - **Which games count.** Only finished games are rated. A game whose house seat needed a server fallback is unrated.
-- **Forfeits.** A round with a forfeit counts as a loss for the forfeiting bot only, and the other three seats' rounds from the forfeit onward are voided. Your partner can't sink you, and nobody gains by forfeiting.
+- **Forfeits.** In an otherwise rated game, all four seats keep rounds completed before the first forfeit round. That round and every later round are excluded for everyone. A forfeit adds no extra rating loss.
 
 ## Game rules
 

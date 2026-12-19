@@ -8,7 +8,7 @@ games as the matchmaker seats the bot. Both keep the seat out of trouble:
   (``bot.fallback``) instead of letting the seat time out and take a strike.
   A view that arrives with ``margin_s`` or less left gets the fallback at
   once, without asking the bot;
-- a bot that raises also gets the fallback move;
+- a bot that raises or returns a malformed answer also gets the fallback move;
 - ``409 stale_rev`` means the table moved on, so the view is fetched again;
 - ``422 illegal_action`` is answered with the fallback move while attempts
   are left;
@@ -19,6 +19,7 @@ games as the matchmaker seats the bot. Both keep the seat out of trouble:
 from __future__ import annotations
 
 import concurrent.futures
+import json
 import logging
 import time
 from collections.abc import Callable
@@ -46,6 +47,33 @@ def _budget(view: View, margin_s: float) -> float:
     return deadline_ms / 1000 - margin_s
 
 
+class _BadAnswer(ValueError):
+    """The bot returned a value that cannot be sent as this decision."""
+
+
+def _answer(bot: Bot, view: View) -> Action:
+    # A timed-out bot can still be editing its copy when the fallback runs.
+    action = bot.decide(json.loads(json.dumps(view)))
+    decision = view["decision"]
+    if not isinstance(action, dict):
+        raise _BadAnswer("expected an action object")
+    kind = action.get("type")
+    if kind == "pass" and decision["type"] == "declare" and len(action) == 1:
+        return {"type": "pass"}
+    if kind != decision["type"] or set(action) != {"type", "cards"}:
+        raise _BadAnswer("action does not match the decision")
+    cards = action["cards"]
+    if not isinstance(cards, list) or not 1 <= len(cards) <= 33:
+        raise _BadAnswer("expected a nonempty list of at most 33 cards")
+    if not all(isinstance(card, str) and 1 <= len(card) <= 3 for card in cards):
+        raise _BadAnswer("expected card codes")
+    if kind == "bury" and len(cards) != decision["bury_count"]:
+        raise _BadAnswer("wrong number of cards to bury")
+    if kind == "declare" and len(cards) > 2:
+        raise _BadAnswer("expected a single or a pair")
+    return {"type": kind, "cards": list(cards)}
+
+
 class Thinker:
     """Runs ``bot.decide`` on a worker thread so a slow bot can be cut off.
     A cut-off call keeps running in the background; its answer is dropped."""
@@ -59,9 +87,11 @@ class Thinker:
         """The bot's action and None, or the fallback and why it was used."""
         if self._busy is not None and not self._busy.done():
             return fallback(view), "the bot is still busy with an earlier view"
-        self._busy = self._pool.submit(self.bot.decide, view)
+        self._busy = self._pool.submit(_answer, self.bot, view)
         try:
             return self._busy.result(timeout=budget_s), None
+        except _BadAnswer as exc:
+            return fallback(view), str(exc)
         except concurrent.futures.TimeoutError:
             return fallback(view), f"no answer within {budget_s:.1f} s"
         except Exception as exc:  # noqa: BLE001 - any bot failure falls back rather than striking the seat
@@ -84,6 +114,12 @@ def _submit(client: Client, view: View, action: Action) -> None:
         try:
             result = client.act(game_id, rev, action)
         except LadderError as exc:
+            if exc.code == "bad_action" and exc.status == 400 and action != fallback(view):
+                log.warning("malformed action at rev %d; using fallback", rev)
+                action = fallback(view)
+                if _skip(view, action):
+                    return
+                continue
             if exc.code == "illegal_action" and exc.body.get("attempts_left", 0) > 0:
                 log.warning("illegal action %s: %s; sending the fallback move", action, exc.message)
                 action = fallback(view)

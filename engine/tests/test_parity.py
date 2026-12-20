@@ -68,6 +68,8 @@ class Replay:
         self.table.rev = self.done
         view = seat_view(self.table, seat)
         if label is not None:
+            if label not in self.labels and view["decision"] is not None:
+                assert seat_view(self.table, seat, can_act=False) == {**view, "decision": None}
             self.labels.setdefault(label, view)
         return digest(view)
 

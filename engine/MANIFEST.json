@@ -1,5 +1,5 @@
 {
-  "engine_digest": "09c45a77576b9262",
+  "engine_digest": "52f69e7794889cba",
   "files": {
     "actions.py": {
       "sha256": "7e58e8c08401885d7b21eb08677a4e1df09e418c819af910974fff1b83eb0b4a",
@@ -56,9 +56,9 @@
       ]
     },
     "view.py": {
-      "sha256": "b691074a45cd3a1e86163ebe9803609484fdb4ca23c030d7b931a8e59fb230a8",
+      "sha256": "0d8949ce82a7a1b6a15263350ac98f28dcb84d6ee954006a6b8842c8bc7113b1",
       "sources": [
-        "c16ecc0bcfc3ad8b596a79616457bd85b4d17cccb6a086bf0a527a4db33d29e3",
+        "9a2039193ad97e55d224bbd361a39d012a8d54c29d9a8237d8848fbdd3be126f",
         "0949be46f7ad5639b40242d5f7ae73439e8df15e50694f930edd133e76c35d64"
       ]
     }

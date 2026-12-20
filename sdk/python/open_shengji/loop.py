@@ -19,7 +19,8 @@ games as the matchmaker seats the bot. Both keep the seat out of trouble:
   view or an action, however long it lasts) is waited out in the same game:
   the loop backs off, fetches the current view afresh and asks the bot about
   any pending decision again, even at the same ``rev``, since a resumed
-  table restarts that decision's clock.
+  table restarts that decision's clock. A pause while looking for the
+  bot's next game is waited out the same way, without rejoining the queue.
 """
 
 from __future__ import annotations
@@ -241,7 +242,17 @@ def run(client: Client, bot: Bot, *, games: int | None = None, poll_s: float = A
     played = 0
     try:
         while games is None or played < games:
-            live = [g for g in client.active_games() if g["status"] not in OVER]
+            try:
+                active = client.active_games()
+            except LadderError as exc:
+                # The bot may already hold a seat it has not discovered yet;
+                # leaving the queue now would abandon that seat to strikes.
+                if exc.code != "ladder_paused":
+                    raise
+                log.warning("ladder paused (%s); looking for games again in %.0f s", exc.message, PAUSED_POLL_S)
+                time.sleep(PAUSED_POLL_S)
+                continue
+            live = [g for g in active if g["status"] not in OVER]
             if not live:
                 if not waiting and on_waiting is not None:
                     on_waiting()

@@ -194,6 +194,31 @@ def test_a_long_pause_is_waited_out_in_the_same_seat(clock):
     assert len(refused_views) > client.retry.attempts
 
 
+def test_a_pause_before_the_seat_is_discovered_keeps_the_seat(clock):
+    # The matchmaker seats the bot as it joins, then the ladder pauses
+    # before the first /games/active succeeds. Leaving the queue then would
+    # leave the seat to be struck on resume.
+    table = Table(clock, action=lambda t: None)
+    discovery: list[float] = []
+
+    def handler(method, path, params, body):
+        if path == "/games/active":
+            discovery.append(clock.now())
+            if clock.now() < 90:
+                return err(503, "ladder_paused")
+        return table(method, path, params, body)
+
+    client, _ = client_for(clock, handler)
+    ended: list[dict[str, Any]] = []
+    run(client, FixedBot({"type": "play", "cards": ["S2"]}), games=1, on_game_end=ended.append)
+
+    assert [e["status"] for e in ended] == ["finished"]
+    assert [k for k, _, _ in table.log if k.endswith("queue")] == ["POST queue", "DELETE queue"]
+    assert [after for kind, _, after in table.log if kind == "view"] == [None, "1"]  # one decision view
+    assert len(table.times("action")) == 1
+    assert len([t for t in discovery if t < 90]) > client.retry.attempts
+
+
 def test_a_rate_limit_that_outlasts_the_retries_drops_only_that_action(clock):
     # A declaration during the deal has no deadline, so only the retry
     # count bounds it; running out of retries does not end play either.

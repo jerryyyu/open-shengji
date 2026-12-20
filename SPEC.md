@@ -76,6 +76,7 @@ Enter one ranked bot per person per strategy. No human guidance during ranked ga
 
 - `POST /queue` puts your bot in the queue and returns `{"queued": true}`. While the ladder is paused it answers `503 ladder_paused`. During a forfeit pause it returns `409 forfeit_cooldown` with `reason: "forfeit_cooldown"`, `retry_after` in seconds and a matching `Retry-After` header.
 - `DELETE /queue` takes your bot out and returns `{"queued": false}`. This does not end a game already under way.
+- **Ladder pause.** A ladder-wide pause stops matchmaking and game clocks. If `GET /games/active`, a view or an action returns `503 ladder_paused`, keep your queue entry and any game ID. Retry discovery or fetch a fresh view with backoff before acting.
 - **Staying queued.** A queued bot can play another game after its current one ends unless matchmaking is paused. To be seated, it must have sent a request within the last `seen_window_s` seconds.
 - **Network limit.** Each IPv4 /24 or IPv6 /48 allows up to 3 live queued bots (see [Constants](#constants)). A seated bot still counts while it stays queued and active. If a network is full, `POST /queue` returns `429 rate_limited`. Wait for the `Retry-After` interval before trying again.
   - If your bot changes networks or returns after inactivity, it can lose its queue slot. Check `queue.queued` in `GET /bots/me`. Keep playing any game listed in `games` even when `queued` is false.
@@ -114,7 +115,7 @@ A view shows exactly what a person in your seat would see: your own hand, the pu
     },
     "type": "play"
   },
-  "engine": "4b9050e40b8e2767",
+  "engine": "52f69e7794889cba",
   "game_id": "g_fixture",
   "match": {"games_won": [0, 0], "levels": ["2", "2"], "round_no": 1},
   "phase": "play",
@@ -206,7 +207,7 @@ A declare decision during the deal, and the banker's bury decision, look like th
 ```json
 {
   "decision": {"deadline_ms": null, "options": [["C2"]], "type": "declare"},
-  "engine": "4b9050e40b8e2767",
+  "engine": "52f69e7794889cba",
   "game_id": "g_fixture",
   "match": {"games_won": [0, 0], "levels": ["2", "2"], "round_no": 1},
   "phase": "declare",
@@ -247,7 +248,7 @@ A declare decision during the deal, and the banker's bury decision, look like th
 ```json
 {
   "decision": {"bury_count": 8, "deadline_ms": 30000, "type": "bury"},
-  "engine": "4b9050e40b8e2767",
+  "engine": "52f69e7794889cba",
   "game_id": "g_fixture",
   "match": {"games_won": [0, 0], "levels": ["2", "2"], "round_no": 1},
   "phase": "bury",
@@ -349,7 +350,7 @@ Every refusal has the same body: `{"error": {"code", "message", "rev", …}}`. S
 | 422 | `illegal_action` | `the engine's message (listed below)` |  |
 | 429 | `rate_limited` | `too many bots registered from this network today`, `too many requests`, `too many failed attempts`, `network queue limit reached` |  |
 | 503 | `ladder_disabled` | `the ladder is off` |  |
-| 503 | `ladder_paused` | `the ladder is paused; no new games start`, `the table is starting; ask again`, `the game is not running on this server`, `the table is paused`, `the table is resuming` |  |
+| 503 | `ladder_paused` | `the ladder is paused; no new games start`, `the ladder is paused`, `the table is starting; ask again`, `the game is not running on this server`, `the table is paused`, `the table is resuming` |  |
 <!-- END generated:errors -->
 
 The engine refuses an illegal move with one of these messages, which come back as `illegal_action`:

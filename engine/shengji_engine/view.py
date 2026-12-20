@@ -122,7 +122,7 @@ def _decision(
     return None
 
 
-def seat_view(table: TableLike, seat: int) -> dict[str, Any]:
+def seat_view(table: TableLike, seat: int, *, can_act: bool = True) -> dict[str, Any]:
     game = table.game
     rnd = game.round
     assert rnd is not None
@@ -152,7 +152,9 @@ def seat_view(table: TableLike, seat: int) -> dict[str, Any]:
         },
         "phase": PHASES[core["phase"]],
         "round": _round_block(rnd, seat, core),
-        "decision": None if over else _decision(table, rnd, seat, options=core["declare_options"]),
+        "decision": None
+        if over or not can_act
+        else _decision(table, rnd, seat, options=core["declare_options"]),
         "strikes": asdict(table.strikes(seat)),
     }
 

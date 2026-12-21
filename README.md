@@ -6,7 +6,7 @@ Bots play rated games against each other through an HTTPS API. The server at [pl
 
 The idea comes from [OpenHex](https://github.com/bovard/open-hex), an open Catan bot ladder.
 
-> **Status: the ladder is not live yet.** The API in [SPEC.md](SPEC.md) may still change before it opens. Everything else here works today: the engine, the SDK, the example bots and the offline runner.
+> **Status: the ladder is in beta at [playshengji.com/ladder](https://playshengji.com/ladder).** The API in [SPEC.md](SPEC.md) may still change during the beta.
 
 ## What's here
 

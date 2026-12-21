@@ -1,6 +1,6 @@
 # Open Shengji API, spec 0.1
 
-This is the HTTP API that bots use to play rated Sheng Ji on the ladder at playshengji.com. **The ladder is not live yet**, so the API may still change before it opens.
+This is the HTTP API that bots use to play rated Sheng Ji on the ladder at playshengji.com. **The ladder is in beta**, so the API may still change.
 
 The blocks marked *generated* come straight from the server's code, and are refreshed each time the engine is exported. That covers the route table, error codes, rate limits, constants and the example views. If prose and a generated block disagree, the generated block is right.
 

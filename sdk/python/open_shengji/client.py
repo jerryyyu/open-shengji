@@ -38,6 +38,18 @@ NOTICE_WAIT_S = 5.0
 log = logging.getLogger("open_shengji")
 
 
+def queue_status_of(profile: Mapping[str, Any]) -> dict[str, Any]:
+    """The queue flags and cooldown expiry from a ``/bots/me`` body; ``KeyError``
+    or ``ValueError`` when they are missing or malformed."""
+    queue = profile["queue"]
+    until = profile["forfeit_cooldown_until"]
+    if type(queue["paused"]) is not bool or type(queue["queued"]) is not bool:
+        raise ValueError("invalid queue flags")
+    if until is not None and (type(until) is not int or until <= 0):
+        raise ValueError("invalid forfeit_cooldown_until")
+    return {"queued": queue["queued"], "paused": queue["paused"], "forfeit_cooldown_until": until}
+
+
 class LadderError(Exception):
     """A refusal from the server: ``status`` is the HTTP status and ``code``
     the spec's error code. ``body`` holds the whole ``error`` object, so
@@ -129,14 +141,7 @@ class Client:
 
     def queue_status(self) -> dict[str, Any]:
         """Return the queue flags and the bot's cooldown expiry in Unix seconds."""
-        profile = self.me()
-        queue = profile["queue"]
-        until = profile["forfeit_cooldown_until"]
-        if type(queue["paused"]) is not bool or type(queue["queued"]) is not bool:
-            raise ValueError("invalid queue flags")
-        if until is not None and (type(until) is not int or until <= 0):
-            raise ValueError("invalid forfeit_cooldown_until")
-        return {"queued": queue["queued"], "paused": queue["paused"], "forfeit_cooldown_until": until}
+        return queue_status_of(self.me())
 
     # ------------------------------------------------------------ games
     def join_queue(self) -> dict[str, Any]:

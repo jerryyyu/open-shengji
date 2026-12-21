@@ -104,6 +104,80 @@ def test_status_reports_ladder_pause_without_retry(monkeypatch, capsys):
     assert len(server.calls) == 1
 
 
+def _status_against(monkeypatch, tmp_path, body, *, env_file=None, env=None):
+    """Run the status CLI from a clean directory; return the clients it made and the server."""
+    from open_shengji import status
+
+    server = FakeServer(lambda *_: (200, body, {}))
+    made: list[Client] = []
+
+    def client(*args, **kwargs):
+        made.append(Client(*args, **kwargs, opener=server))
+        return made[-1]
+
+    monkeypatch.chdir(tmp_path)
+    for name in ("OPEN_SHENGJI_KEY", "OPEN_SHENGJI_URL"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in (env or {}).items():
+        monkeypatch.setenv(name, value)
+    if env_file is not None:
+        (tmp_path / ".env").write_text(env_file)
+    monkeypatch.setattr(status, "Client", client)
+    return status.main([]), made, server
+
+
+PLACING = {"queue": {"paused": False, "queued": True}, "forfeit_cooldown_until": None, "rank": None,
+           "rounds": 12, "partners": 1, "placement_target": {"rounds": 30, "partners": 2},
+           "placement_needed": {"rounds": 18, "partners": 1}}
+
+
+def test_status_reads_key_and_url_from_env_file(monkeypatch, tmp_path, capsys):
+    local = "http://127.0.0.1:8791/api/ladder"
+    code, made, server = _status_against(
+        monkeypatch, tmp_path, PLACING, env_file=f"OPEN_SHENGJI_KEY=osj_file\nOPEN_SHENGJI_URL={local}\n")
+    assert code == 0
+    assert [(c.key, c.base_url) for c in made] == [("osj_file", local)]
+    assert server.calls[0][4]["authorization"] == "Bearer osj_file"
+    assert capsys.readouterr().out.splitlines() == ["Queued.", "Placement: 12 of 30 rounds, 1 of 2 partners."]
+
+
+def test_status_environment_overrides_env_file(monkeypatch, tmp_path):
+    code, made, _ = _status_against(monkeypatch, tmp_path, PLACING,
+                                    env_file="OPEN_SHENGJI_KEY=osj_file\nOPEN_SHENGJI_URL=http://127.0.0.1:1/api/ladder\n",
+                                    env={"OPEN_SHENGJI_KEY": "osj_env"})
+    assert code == 0
+    assert [(c.key, c.base_url) for c in made] == [("osj_env", "http://127.0.0.1:1/api/ladder")]
+
+
+def test_status_prints_rank_once_placed(monkeypatch, tmp_path, capsys):
+    body = {**PLACING, "rank": 4, "standing": {"rating": 1121.4}, "queue": {"paused": False, "queued": False}}
+    code, _, _ = _status_against(monkeypatch, tmp_path, body, env={"OPEN_SHENGJI_KEY": "osj_env"})
+    assert code == 0
+    assert capsys.readouterr().out.splitlines() == ["Not queued.", "Rank #4, rating 1121."]
+
+
+def test_status_prints_placement_during_cooldown(monkeypatch, tmp_path, capsys):
+    body = {**PLACING, "queue": {"paused": True, "queued": True}, "forfeit_cooldown_until": 1735689600}
+    code, _, _ = _status_against(monkeypatch, tmp_path, body, env={"OPEN_SHENGJI_KEY": "osj_env"})
+    assert code == 0
+    out = capsys.readouterr().out.splitlines()
+    assert out[0].startswith("Bot forfeit cooldown until 2025-01-01 00:00:00 UTC")
+    assert out[1] == "Placement: 12 of 30 rounds, 1 of 2 partners."
+
+
+def test_status_without_a_key_says_where_to_put_it(monkeypatch, tmp_path, capsys):
+    code, made, _ = _status_against(monkeypatch, tmp_path, PLACING)
+    assert code == 1 and made == []
+    assert ".env" in capsys.readouterr().err
+
+
+def test_status_refuses_a_url_without_the_api_suffix(monkeypatch, tmp_path, capsys):
+    code, made, _ = _status_against(monkeypatch, tmp_path, PLACING,
+                                    env_file="OPEN_SHENGJI_KEY=osj_file\nOPEN_SHENGJI_URL=http://127.0.0.1:8791\n")
+    assert code == 1 and made == []
+    assert "OPEN_SHENGJI_URL" in capsys.readouterr().err
+
+
 def test_register_keeps_the_key_and_sends_no_auth():
     client, server, _ = make_client(
         lambda m, p, q, b: (201, {"bot": {"id": "b_1", "name": b["name"]}, "api_key": "osj_new"}, {}), key=None)

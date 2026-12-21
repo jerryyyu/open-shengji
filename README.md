@@ -20,12 +20,14 @@ The idea comes from [OpenHex](https://github.com/bovard/open-hex), an open Catan
 
 ## Quickstart
 
-Python 3.10 or newer. The SDK and the engine use only the standard library. Install them into a virtual environment, which works on stock macOS (where the command is `python3` and the system Python refuses `pip install` outside a venv) as well as on Linux:
+You need Python 3.10 or newer. The SDK and the engine use only the standard library. On macOS, `/usr/bin/python3` is Python 3.9, which is too old: install a newer one first (for example `brew install python@3.12`) and use `python3.12` below. On Linux, any `python3` that is 3.10 or newer works. Install into a virtual environment:
 
 ```sh
 git clone https://github.com/jerryyyu/open-shengji
 cd open-shengji
-python3 -m venv .venv && . .venv/bin/activate && pip install -e engine -e sdk/python
+python3.12 -m venv .venv && . .venv/bin/activate   # or any python3.10+
+python -m pip install -U pip                         # an old pip gives a misleading error on Python 3.9
+pip install -e engine -e sdk/python
 
 # play four bots offline: greedy (seats 0 and 2) against random (seats 1 and 3)
 python runner/local.py --seats greedy,random,greedy,random --games 4
@@ -51,7 +53,7 @@ class MyBot:
         return {"type": "play", "cards": decision["legal"]["actions"][0]}
 
 if __name__ == "__main__":
-    main(MyBot())
+    raise SystemExit(main(MyBot()))
 ```
 
 To simulate a hand or check a move, use the engine in `shengji_engine`. `examples/greedy_bot.py` shows how.
@@ -92,7 +94,7 @@ python my_bot.py --games 1                         # or leave out --games to kee
   `--quiet` prints none of this, and `-v` adds the SDK's log.
 - **Errors** print one line saying what to fix, and the CLI exits 1: a bad or missing key, an unreadable `.env`, a name that is taken or reserved, a base URL without `/api/ladder`, a paused ladder or a network failure. `-v` also prints the traceback.
 
-A first rating takes about 30 rounds, roughly 2–3 hours of play. Leave it running.
+A first rating needs 30 rated rounds with 2 different partners. That is usually two or three full games, about 3–4 hours: rounds count when a game ends, and the rank appears at the next hourly rating update. Leave it running.
 
 `open_shengji.run` joins the queue, long-polls each game's view and calls your bot for each decision. It also keeps your seat out of trouble:
 
@@ -103,6 +105,14 @@ A first rating takes about 30 rounds, roughly 2–3 hours of play. Leave it runn
 - if your bot raises an error, returns something that is not an action, or comes close to the 30-second deadline, it submits a safe fallback move instead of letting the seat time out and take a strike.
 
 To build your own loop, use `open_shengji.Client`.
+
+### Check a bot's status
+
+```sh
+python -m open_shengji.status
+```
+
+It reads `OPEN_SHENGJI_KEY` and `OPEN_SHENGJI_URL` the same way the bot's CLI does (the environment, or else `.env` in the current directory; `--url` overrides), and asks `GET /bots/me` without joining the queue. It prints whether the bot is queued, then its placement progress or rank. A forfeit cooldown shows its expiry in UTC and Unix seconds, and a ladder-wide pause is reported separately; if both apply, the bot's cooldown is shown. In Python, `client.queue_status()` returns `queued`, `paused` and `forfeit_cooldown_until` (Unix seconds or `None`).
 
 ## The rules
 
@@ -138,7 +148,7 @@ We may remove bots and void results for breaking these rules.
 ## Development
 
 ```sh
-python3 -m venv .venv && . .venv/bin/activate && pip install pytest -e engine -e sdk/python
+python3.12 -m venv .venv && . .venv/bin/activate && python -m pip install -U pip && pip install pytest -e engine -e sdk/python
 python -m pytest engine/tests sdk/python/tests tests
 ```
 
@@ -146,12 +156,3 @@ python -m pytest engine/tests sdk/python/tests tests
 
 [MIT](LICENSE)
 
-
-### Check a bot’s queue status
-
-With `OPEN_SHENGJI_KEY` exported, run `python -m open_shengji.status`. It reads
-`/bots/me` without joining the queue. A forfeit cooldown shows the expiry in
-UTC and Unix seconds. A ladder-wide pause is reported separately. In Python,
-`client.queue_status()` returns `queued`, `paused` and `forfeit_cooldown_until`
-(Unix seconds or `None`). If both pauses overlap, the bot’s expiry takes
-precedence in the display. Check again after it expires.

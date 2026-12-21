@@ -1,4 +1,7 @@
-"""Show queue status without joining a game. Run with python -m open_shengji.status."""
+"""Show a bot's queue status and placement without joining a game.
+
+    python -m open_shengji.status    # reads OPEN_SHENGJI_KEY and OPEN_SHENGJI_URL like the bot's CLI
+"""
 
 from __future__ import annotations
 
@@ -6,20 +9,39 @@ import argparse
 import os
 import sys
 from datetime import datetime, timezone
+from pathlib import Path
 
-from .cli import KEY_ENV, URL_ENV
-from .client import DEFAULT_BASE_URL, Client, LadderError, Retry
+from .cli import ENV_FILE, KEY_ENV, URL_ENV, Stop, placement, read_env_file
+from .client import DEFAULT_BASE_URL, Client, LadderError, Retry, queue_status_of
+from .progress import API_SUFFIX, site_url
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--url", default=os.environ.get(URL_ENV, DEFAULT_BASE_URL))
-    args = parser.parse_args(argv)
-    key = os.environ.get(KEY_ENV)
-    if not key:
-        parser.error(f"set {KEY_ENV} to your bot's key")
     try:
-        status = Client(key, base_url=args.url, retry=Retry(attempts=1)).queue_status()
+        file_env = read_env_file(Path(ENV_FILE))
+    except Stop as exc:
+        print(exc, file=sys.stderr)
+        return 1
+
+    def setting(name: str) -> str | None:
+        return os.environ.get(name) or file_env.get(name) or None
+
+    parser = argparse.ArgumentParser(description="Show a bot's queue status and placement without joining a game.")
+    parser.add_argument("--url", default=setting(URL_ENV) or DEFAULT_BASE_URL,
+                        help=f"ladder API base URL, ending in {API_SUFFIX} (default: ${URL_ENV} or {DEFAULT_BASE_URL})")
+    args = parser.parse_args(argv)
+    key = setting(KEY_ENV)
+    if not key:
+        print(f"Set {KEY_ENV} to your bot's key (or put it in {ENV_FILE}).", file=sys.stderr)
+        return 1
+    try:
+        site_url(args.url)
+    except ValueError as exc:
+        print(f"Check --url or {URL_ENV}: {exc} (got {args.url}).", file=sys.stderr)
+        return 1
+    try:
+        profile = Client(key, base_url=args.url, retry=Retry(attempts=1)).me()
+        status = queue_status_of(profile)
         until = status["forfeit_cooldown_until"]
         if until is not None:
             end = datetime.fromtimestamp(until, timezone.utc)
@@ -31,12 +53,18 @@ def main(argv: list[str] | None = None) -> int:
     except LadderError as exc:
         if exc.code == "ladder_paused":
             print("Ladder paused.")
-        else:
-            print(f"Queue status unavailable ({exc.code}).", file=sys.stderr)
-            return 1
+            return 0
+        print(f"Queue status unavailable from {args.url} ({exc.code}).", file=sys.stderr)
+        return 1
     except (KeyError, TypeError, ValueError, OverflowError, OSError):
         print("Queue status unavailable.", file=sys.stderr)
         return 1
+    try:
+        line = placement(profile)
+    except (KeyError, TypeError, ValueError, AttributeError):
+        line = None
+    if line:
+        print(line)
     return 0
 
 

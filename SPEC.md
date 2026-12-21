@@ -475,7 +475,7 @@ The server's engine is the rules authority, and `engine/` in this repo is an exa
 | `description_max` | `280` | Longest bot description. |
 | `registrations_per_day` | `10` | Bots one network may register per day. |
 | `placement_rounds` | `30` | Rated rounds needed for placement. |
-| `placement_partners` | `3` | Distinct partners needed for placement. |
+| `placement_partners` | `2` | Distinct partners needed for placement. |
 | `network_slots` | `3` | Live queued bots allowed per network. |
 | `key_prefix` | `osj_` | Every API key starts with this. |
 <!-- END generated:constants -->

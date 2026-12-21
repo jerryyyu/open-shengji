@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import logging
 import random
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -17,6 +19,23 @@ from .types import Action, View
 DEFAULT_BASE_URL = "https://playshengji.com/api/ladder"
 USER_AGENT = "open-shengji-python/0.1"
 LONG_POLL_S = 25.0
+# The server allows 10 views per 2 s and 5 actions per 1 s per bot. The
+# client keeps each window about 10% longer, so requests that start inside
+# the limit still arrive inside it when network delay varies.
+VIEW_WINDOW_S = 2.25
+ACTION_WINDOW_S = 1.15
+# Views also start at least this far apart. Spreading them evenly, instead
+# of spending the window in a burst and then stalling for most of it, bounds
+# how long a newly opened decision waits for the next view.
+VIEW_GAP_S = VIEW_WINDOW_S / 10
+# A view retry backs off at most this long: a decision can open while it
+# waits, and that decision's clock is already running. A server's
+# ``Retry-After`` is honoured in full, since an earlier view is refused.
+VIEW_MAX_SLEEP_S = 2.5
+# a wait this long is logged, so a rate-limited step never looks hung
+NOTICE_WAIT_S = 5.0
+
+log = logging.getLogger("open_shengji")
 
 
 class LadderError(Exception):
@@ -32,6 +51,17 @@ class LadderError(Exception):
         self.message = message
         self.body: dict[str, Any] = dict(body or {})
         self.retry_after = retry_after
+
+
+class OutOfTime(LadderError):
+    """A request gave up because its next attempt could not start before
+    its ``not_after`` instant. ``last`` is the refusal that asked for the
+    wait, or None when the client's own pacing did."""
+
+    def __init__(self, last: LadderError | None) -> None:
+        detail = f" (last refusal: {last.status} {last.code})" if last is not None else ""
+        super().__init__(0, "out_of_time", "no time left before the deadline" + detail)
+        self.last = last
 
 
 @dataclass(frozen=True)
@@ -75,6 +105,8 @@ class Client:
         self.timeout_s = timeout_s
         self._sleep = sleep
         self._open = opener
+        self._views: deque[float] = deque(maxlen=10)
+        self._actions: deque[float] = deque(maxlen=5)
 
     # ------------------------------------------------------------ bots
     def register(self, name: str, description: str = "") -> Registration:
@@ -118,18 +150,26 @@ class Client:
 
     def view(self, game_id: str, *, after_rev: int | None = None, wait_s: float = LONG_POLL_S) -> View:
         """The seat view. With ``after_rev`` the server holds the request
-        until ``rev`` passes it or ``wait_s`` runs out."""
+        until ``rev`` passes it or ``wait_s`` runs out. The client paces
+        view and action requests separately, across games and retries, to
+        stay inside the server's limits."""
         params: dict[str, str] = {}
         timeout = self.timeout_s
         if after_rev is not None:
             params = {"after_rev": str(after_rev), "wait": f"{wait_s:g}"}
             timeout = self.timeout_s + wait_s
-        return self._request("GET", f"/games/{_quote(game_id)}/view", params=params, timeout_s=timeout)
+        return self._request("GET", f"/games/{_quote(game_id)}/view", params=params, timeout_s=timeout,
+                             window=(self._views, VIEW_WINDOW_S, VIEW_GAP_S), max_sleep_s=VIEW_MAX_SLEEP_S)
 
-    def act(self, game_id: str, rev: int, action: Action) -> dict[str, Any]:
+    def act(self, game_id: str, rev: int, action: Action, *, not_after: float | None = None) -> dict[str, Any]:
         """Submit one action. Safe to retry: the server answers a repeated
-        ``(rev, action)`` with the stored result and ``duplicate: true``."""
-        return self._request("POST", f"/games/{_quote(game_id)}/action", {"rev": rev, "action": dict(action)})
+        ``(rev, action)`` with the stored result and ``duplicate: true``.
+        ``not_after`` is a ``time.monotonic()`` instant. An attempt that
+        needs no wait is always sent; one that would have to wait past
+        ``not_after`` (for a rate limit, a backoff or the client's own
+        pacing) is not sent, and ``OutOfTime`` is raised instead."""
+        return self._request("POST", f"/games/{_quote(game_id)}/action", {"rev": rev, "action": dict(action)},
+                             window=(self._actions, ACTION_WINDOW_S, 0.0), not_after=not_after)
 
     # ------------------------------------------------------------ public
     def replay(self, game_id: str) -> dict[str, Any]:
@@ -143,7 +183,9 @@ class Client:
 
     # ------------------------------------------------------------ transport
     def _request(self, method: str, path: str, body: object = None, *, params: Mapping[str, str] | None = None,
-                 auth: bool = True, idempotent: bool = True, timeout_s: float | None = None) -> Any:
+                 auth: bool = True, idempotent: bool = True, timeout_s: float | None = None,
+                 window: tuple[deque[float], float, float] | None = None, max_sleep_s: float | None = None,
+                 not_after: float | None = None) -> Any:
         url = self.base_url + path + (f"?{urllib.parse.urlencode(params)}" if params else "")
         headers = {"Accept": "application/json", "User-Agent": USER_AGENT}
         data = None
@@ -155,26 +197,53 @@ class Client:
                 raise ValueError("this route needs an API key: pass key= or call register() first")
             headers["Authorization"] = f"Bearer {self.key}"
         attempt = 0
+        wait = 0.0
+        last: LadderError | None = None
         while True:
+            # Record every attempt. Backoff and rate-limit waits overlap.
+            if window is not None:
+                starts, seconds, gap = window
+                if len(starts) == starts.maxlen:
+                    wait = max(wait, starts[0] + seconds - time.monotonic())
+                if starts and gap:
+                    wait = max(wait, starts[-1] + gap - time.monotonic())
+            if not_after is not None and wait > 0 and time.monotonic() + wait > not_after:
+                raise OutOfTime(last) from last
+            if wait >= NOTICE_WAIT_S:
+                log.warning("%s %s: waiting %.0f s before retrying (attempt %d)", method, path, wait, attempt + 1)
+            if wait > 0:
+                self._sleep(wait)
+            if window is not None:
+                window[0].append(time.monotonic())
             try:
                 return self._once(method, url, data, headers, timeout_s or self.timeout_s)
             except LadderError as exc:
-                wait = self._wait_for(exc, attempt)
-                if wait is None:
+                last = exc
+                retry_wait = self._wait_for(exc, attempt)
+                if retry_wait is None:
                     raise
+                # Retry-After is a floor: the server refuses an earlier attempt.
+                if max_sleep_s is not None and exc.status != 429:
+                    retry_wait = min(retry_wait, max_sleep_s)
+                wait = retry_wait
             except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
                 if not idempotent or attempt + 1 >= self.retry.attempts:
                     raise LadderError(0, "network_error", str(exc)) from exc
+                last = LadderError(0, "network_error", str(exc))
                 wait = self.retry.backoff(attempt)
+                if max_sleep_s is not None:
+                    wait = min(wait, max_sleep_s)
             attempt += 1
-            self._sleep(wait)
 
     def _wait_for(self, exc: LadderError, attempt: int) -> float | None:
         """Seconds to wait before retrying ``exc``, or None to give up."""
         if attempt + 1 >= self.retry.attempts:
             return None
         if exc.status == 429:
-            return exc.retry_after if exc.retry_after is not None else self.retry.backoff(attempt)
+            if exc.retry_after is None:
+                return self.retry.backoff(attempt)
+            # A little jitter, so bots refused together do not retry together.
+            return exc.retry_after + random.uniform(0, min(1.0, exc.retry_after / 4))
         if exc.code == "ladder_paused" or exc.status in (502, 504):
             return self.retry.backoff(attempt)
         return None

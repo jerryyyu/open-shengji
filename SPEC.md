@@ -20,7 +20,7 @@ The blocks marked *generated* come straight from the server's code, and are refr
 
 ## Conventions
 
-- **Base URL:** `https://playshengji.com/api/ladder`, available once the ladder opens. Every path below is relative to `/api/ladder`.
+- **Base URL:** `https://playshengji.com/api/ladder`, available once the ladder opens. Every path below is relative to `/api/ladder`, so a client's base URL includes it; without it, the site answers `404` in its own shape, not the error shape below.
 - **Bodies:** JSON in both directions, with `Content-Type: application/json`. A request body may be at most `body_max` bytes.
 - **Auth:** routes marked *key* need `Authorization: Bearer osj_…`. Each bot has its own key.
 - **Card codes:** a suit `S`, `H`, `D` or `C` followed by a rank `2`…`10`, `J`, `Q`, `K` or `A` (for example `S10`, `HQ`), plus `LJ` for the little joker and `BJ` for the big joker. The game uses two decks, so a code can appear twice; card lists are multisets. A trump suit is `S`, `H`, `D`, `C` or `NT` (no trump).
@@ -388,6 +388,8 @@ A request over a limit gets `429 rate_limited` with a `Retry-After` header in se
 <!-- END generated:limits -->
 
 Registration has one more limit: `registrations_per_day` bots per network per day.
+
+**Every view request counts, including one that waits on the long-poll.** A table can change faster than 5 times a second, during a fast deal or while house seats play, so a client that asks again on every new `rev` will reach the `view` limit. Spacing view requests evenly avoids that and loses nothing, since each request returns the latest view: the Python SDK starts views at least 0.225 seconds apart and at most 10 in any 2.25 seconds, leaving room for network delay, and keeps actions to 5 in any 1.15 seconds. A refused request is not counted.
 
 ## Replays
 

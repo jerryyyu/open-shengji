@@ -7,10 +7,12 @@ import urllib.error
 import urllib.parse
 from collections.abc import Callable
 from email.message import Message
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+from open_shengji import client as transport
 from open_shengji import Client, LadderError, Retry, fallback, play_game
 from open_shengji.types import Action, View
 
@@ -128,7 +130,7 @@ def test_rate_limit_waits_for_retry_after():
     answers = [err(429, "rate_limited", retry_after=7), (200, {"games": []}, {})]
     client, server, slept = make_client(lambda m, p, q, b: answers.pop(0))
     client.active_games()
-    assert slept == [7.0]
+    assert len(slept) == 1 and 7.0 <= slept[0] <= 8.0
     assert len(server.calls) == 2
 
 
@@ -274,3 +276,71 @@ def test_fallback_moves():
     bury = fallback(_view(1, {"type": "bury", "bury_count": 8}))
     assert bury == {"type": "bury", "cards": ["S2", "S3", "S4", "S6", "S7", "S8", "S9", "SJ"]}
     assert fallback(_view(1, PLAY)) == {"type": "play", "cards": ["S2"]}
+
+
+def test_views_are_spread_and_actions_are_not_held_back_by_them(monkeypatch):
+    now = 0.0
+    starts = []
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    def handle(method, path, params, body):
+        starts.append((path.rsplit("/", 1)[1], now))
+        return 200, {"rev": len(starts)}, {}
+
+    monkeypatch.setattr(transport, "time", SimpleNamespace(monotonic=lambda: now))
+    client = Client("key", opener=FakeServer(handle), sleep=sleep)
+    gap, window_a = transport.VIEW_GAP_S, transport.ACTION_WINDOW_S
+    for i in range(12):
+        client.view("g_1", after_rev=i)
+    views = [t for kind, t in starts]
+    assert views == pytest.approx([i * gap for i in range(12)])
+    # 12 views fit no 2 s window more than 10 at a time, with room to spare
+    assert all(views[i + 10] - views[i] >= transport.VIEW_WINDOW_S for i in range(2))
+    t0 = now
+    for i in range(6):
+        client.act("g_2", i, {"type": "pass"})
+    acts = [t for kind, t in starts if kind == "action"]
+    assert acts == pytest.approx([t0] * 5 + [t0 + window_a])
+    client.view("g_2")  # the gap since the last view has long passed
+    assert starts[-1][1] == pytest.approx(t0 + window_a)
+
+
+@pytest.mark.parametrize("retry_after, expected", [(0, transport.ACTION_WINDOW_S), (3, 3.75)])
+def test_retries_consume_slots_and_waits_overlap(monkeypatch, retry_after, expected):
+    now = 0.0
+    starts = []
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    def handle(method, path, params, body):
+        starts.append(now)
+        if len(starts) == 5:
+            return err(429, "rate_limited", retry_after=retry_after)
+        return 200, {"ok": True}, {}
+
+    monkeypatch.setattr(transport, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(transport.random, "uniform", lambda low, high: high)  # the most jitter
+    client = Client("key", opener=FakeServer(handle), sleep=sleep)
+    for rev in range(5):
+        client.act("g_1", rev, {"type": "pass"})
+    assert starts == pytest.approx([0] * 5 + [expected])
+
+
+def test_long_waits_are_logged(monkeypatch, caplog):
+    now = 0.0
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    answers = [err(429, "rate_limited", retry_after=600), (200, {"games": []}, {})]
+    monkeypatch.setattr(transport, "time", SimpleNamespace(monotonic=lambda: now))
+    client = Client("key", opener=FakeServer(lambda *_: answers.pop(0)), sleep=sleep)
+    with caplog.at_level("WARNING", logger="open_shengji"):
+        client.active_games()
+    assert "waiting 6" in caplog.text

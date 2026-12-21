@@ -254,7 +254,7 @@ def placement(me: dict[str, Any]) -> str | None:
             continue
         goal = target.get(unit)
         noun = unit if (goal or have) != 1 else unit[:-1]
-        parts.append(f"{have} of {goal} {noun}" if goal else f"{have} {noun}, {needed.get(unit, 0)} more needed")
+        parts.append(f"{min(have, goal)} of {goal} {noun}" if goal else f"{have} {noun}, {needed.get(unit, 0)} more needed")
     if not needed.get("rounds") and not needed.get("partners"):
         return "Placement: " + ", ".join(parts) + "; ranked at the next rating update."
     return "Placement: " + ", ".join(parts) + "."

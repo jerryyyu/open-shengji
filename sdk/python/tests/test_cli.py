@@ -123,6 +123,14 @@ def test_a_missed_round_end_still_gets_a_line(monkeypatch, tmp_path, capsys):
     assert "Round 2: lost" in out
 
 
+def test_post_game_progress_caps_partners_while_rounds_remain(monkeypatch, tmp_path, capsys):
+    me = {**ME, "partners": 4, "placement_target": {"rounds": 30, "partners": 2},
+          "placement_needed": {"rounds": 28, "partners": 0}}
+    install(monkeypatch, tmp_path, ladder({"g_1": two_round_game("g_1")}, me=me))
+    assert cli.main(FixedBot({}), ["--games", "1"]) == 0
+    assert "Placement: 2 of 30 rounds, 2 of 2 partners." in capsys.readouterr().out.splitlines()
+
+
 def test_server_without_placement_fields_prints_no_placement(monkeypatch, tmp_path, capsys):
     install(monkeypatch, tmp_path, ladder({"g_1": two_round_game("g_1")}, me={"bot": {"id": "b_mine", "name": "M"}}))
     assert cli.main(FixedBot({}), ["--games", "1"]) == 0
@@ -238,7 +246,8 @@ def test_placement_line():
     assert cli.placement({"bot": {}}) is None
     done = {"rank": None, "rounds": 31, "partners": 3, "placement_target": {"rounds": 30, "partners": 3},
             "placement_needed": {"rounds": 0, "partners": 0}}
-    assert cli.placement(done) == "Placement: 31 of 30 rounds, 3 of 3 partners; ranked at the next rating update."
+    assert cli.placement(done) == "Placement: 30 of 30 rounds, 3 of 3 partners; ranked at the next rating update."
+    assert done["rounds"] == 31
     no_target = {"rank": None, "rounds": 5, "partners": 1, "placement_needed": {"rounds": 25, "partners": 2}}
     assert cli.placement(no_target) == "Placement: 5 rounds, 25 more needed, 1 partner, 2 more needed."
 

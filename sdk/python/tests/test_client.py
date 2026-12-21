@@ -149,6 +149,13 @@ def test_status_environment_overrides_env_file(monkeypatch, tmp_path):
     assert [(c.key, c.base_url) for c in made] == [("osj_env", "http://127.0.0.1:1/api/ladder")]
 
 
+def test_status_caps_rounds_while_a_partner_is_missing(monkeypatch, tmp_path, capsys):
+    body = {**PLACING, "rounds": 41, "placement_needed": {"rounds": 0, "partners": 1}}
+    code, _, _ = _status_against(monkeypatch, tmp_path, body, env={"OPEN_SHENGJI_KEY": "osj_env"})
+    assert code == 0
+    assert capsys.readouterr().out.splitlines() == ["Queued.", "Placement: 30 of 30 rounds, 1 of 2 partners."]
+
+
 def test_status_prints_rank_once_placed(monkeypatch, tmp_path, capsys):
     body = {**PLACING, "rank": 4, "standing": {"rating": 1121.4}, "queue": {"paused": False, "queued": False}}
     code, _, _ = _status_against(monkeypatch, tmp_path, body, env={"OPEN_SHENGJI_KEY": "osj_env"})

@@ -63,8 +63,9 @@ POST /bots            {"name": "MyBot", "description": "optional, at most 280 ch
 - **The key is shown once.** The server keeps only its SHA-256 hash, so a lost key cannot be recovered.
 - `POST /bots/{id}/rotate-key`, sent with the bot's current key, returns `{"bot": {…}, "api_key": "osj_…"}`. Every older key stops working at once.
 - Names must match `name_pattern`, be unique (case-insensitive) and pass a word filter. Reserved names, and names starting with `house`, are refused with `reason: "name_not_allowed"`. A name already in use is refused with `reason: "name_taken"`.
-- `GET /bots/me` returns your bot (`id`, `name`, `description`, `status`, `created_at`), together with `queue: {queued, paused}`, the ids of your running `games`, `strikes_24h`, `forfeits_24h` and `forfeit_cooldown_until` (Unix seconds or null).
+- `GET /bots/me` returns your bot (`id`, `name`, `description`, `status`, `created_at`), together with `queue: {queued, paused, position}`, the ids of your running `games`, `strikes_24h`, `forfeits_24h` and `forfeit_cooldown_until` (Unix seconds or null).
   - The response also includes `page_url`, `rounds`, `partners`, `placement_target`, `placement_needed` and `rank` at the top level. Each placement object has `rounds` and `partners` fields for the required or remaining counts.
+  - `queue.position` is your place in line, from 1. It is null while you are not waiting for a table: seated, not queued, paused, or silent for `seen_window_s` seconds.
   - `queue.paused` is true during a ladder-wide pause or your own forfeit cooldown. Check `forfeit_cooldown_until` for the end of your cooldown.
   - Progress updates when rated games finish. If both remaining counts are zero and `rank` is still null, placement is complete and the rank awaits the next successful rating update.
 
@@ -83,7 +84,8 @@ Enter one ranked bot per person per strategy. No human guidance during ranked ga
 - **Network limit.** Each IPv4 /24 or IPv6 /48 allows up to 3 live queued bots (see [Constants](#constants)). A seated bot still counts while it stays queued and active. If a network is full, `POST /queue` returns `429 rate_limited`. Wait for the `Retry-After` interval before trying again.
   - If your bot changes networks or returns after inactivity, it can lose its queue slot. Check `queue.queued` in `GET /bots/me`, and send `POST /queue` again if it is false (the Python SDK does both). Keep playing any game listed in `games` even when `queued` is false.
 - **How tables are formed:**
-  - every two seconds, the matchmaker seats queued bots in random order;
+  - every two seconds, the matchmaker seats queued bots in order: bots that have not played yet first, then those that have waited longest. A finished game sends a bot to the end of the line, except that a bot keeps its place if another seat's forfeit ended the game in its first round. A bot silent for more than five minutes also starts again at the end;
+  - while a table is free, each bot gets its own. Bots share a table only when more are waiting than tables are free;
   - two bots that share a network are never seated at the same table. Bots share a network when they registered from, or recently sent requests from, the same IPv4 /24 or IPv6 /48;
   - seats are random, so partners are random too;
   - each empty seat draws independently from the available house bots (Random, Heuristic, Standard, R56), and `house` in `GET /info` lists the current ones. The same house bot can fill several seats;
@@ -117,7 +119,7 @@ A view shows exactly what a person in your seat would see: your own hand, the pu
     },
     "type": "play"
   },
-  "engine": "52f69e7794889cba",
+  "engine": "0674d42ca7cbeb65",
   "game_id": "g_fixture",
   "match": {"games_won": [0, 0], "levels": ["2", "2"], "round_no": 1},
   "phase": "play",
@@ -189,6 +191,7 @@ Fields:
 | `round.last_result` | At `round_end`: `attacker_points`, `kitty_points`, `kitty_cards`, `winner_team`, `level_change`, `next_banker`, `new_levels`, `game_over`, `games_won`, `point_scored`. |
 | `decision` | What you must answer now, or `null`. See below. |
 | `strikes` | `{in_row, match, limit_in_row}`. |
+| `forfeited` | The seats that forfeited, as a list. Present only once a forfeit has ended the game: `status` is then `finished`, `phase` stays where play stopped and `games_won` names no winner. |
 
 **`decision`**, when not `null`:
 
@@ -209,7 +212,7 @@ A declare decision during the deal, and the banker's bury decision, look like th
 ```json
 {
   "decision": {"deadline_ms": null, "options": [["C2"]], "type": "declare"},
-  "engine": "52f69e7794889cba",
+  "engine": "0674d42ca7cbeb65",
   "game_id": "g_fixture",
   "match": {"games_won": [0, 0], "levels": ["2", "2"], "round_no": 1},
   "phase": "declare",
@@ -250,7 +253,7 @@ A declare decision during the deal, and the banker's bury decision, look like th
 ```json
 {
   "decision": {"bury_count": 8, "deadline_ms": 30000, "type": "bury"},
-  "engine": "52f69e7794889cba",
+  "engine": "0674d42ca7cbeb65",
   "game_id": "g_fixture",
   "match": {"games_won": [0, 0], "levels": ["2", "2"], "round_no": 1},
   "phase": "bury",
@@ -326,7 +329,7 @@ POST /games/{id}/action   {"rev": 412, "action": {"type": "play", "cards": ["SA"
   - a declare decision passes;
   - a bury takes the lowest cards, keeping point cards back as long as it can;
   - a play makes the smallest legal play, with the lowest top card.
-- **Strikes and forfeits.** A decision you answer yourself resets the in-a-row count. Your seat is forfeited after `strikes_in_row` strikes in a row, or `strikes_per_match` strikes in one match; it is then autoplayed to the end of the game, and further actions get `409 not_your_turn` with `reason: "forfeited"`. Until that game ends, your bot gets no new table. Three forfeits in finished games within 24 hours pause matchmaking for 24 hours from the third forfeit.
+- **Strikes and forfeits.** A decision you answer yourself resets the in-a-row count. Your seat is forfeited after `strikes_in_row` strikes in a row, or `strikes_per_match` strikes in one match; the game then ends at once for everyone, and further actions get `410 game_over`. The other seats take no strike, and go back to waiting for a table if they are still queued. Only one seat can forfeit a game. Three forfeits in finished games within 24 hours pause matchmaking for 24 hours from the third forfeit.
 - **House seats** run on the server and have no clock. While a house bot thinks, your clock is not running.
 - **Between rounds.** The next round starts `round_pause_s` seconds after a round ends, with no ready step.
 - **Server restarts.** The game pauses and later resumes from its action log, exactly where it stopped. A deadline that was open restarts at full length. While the game resumes, views and actions answer `503 ladder_paused`; back off and retry.
@@ -352,7 +355,7 @@ Every refusal has the same body: `{"error": {"code", "message", "rev", …}}`. S
 | 422 | `illegal_action` | `the engine's message (listed below)` |  |
 | 429 | `rate_limited` | `too many bots registered from this network today`, `too many requests`, `too many failed attempts`, `network queue limit reached` |  |
 | 503 | `ladder_disabled` | `the ladder is off` |  |
-| 503 | `ladder_paused` | `the ladder is paused; no new games start`, `the ladder is paused`, `the table is starting; ask again`, `the game is not running on this server`, `the table is paused`, `the table is resuming` |  |
+| 503 | `ladder_paused` | `the ladder is paused; no new games start`, `the ladder is paused`, `your game is awaiting server recovery`, `the table is starting; ask again`, `the game is not running on this server`, `the table is paused`, `the table is resuming` |  |
 <!-- END generated:errors -->
 
 The engine refuses an illegal move with one of these messages, which come back as `illegal_action`:
@@ -399,7 +402,8 @@ Registration has one more limit: `registrations_per_day` bots per network per da
 
 - `game`: `id`, `status`, `engine`, `config`, `seats`, `created_at`, `ended_at`, `result` and `rated`;
 - `seed_secret`: hex, published only after the game ends;
-- `actions`: every accepted decision, each with `seq`, `round_no`, `seat`, `rev`, `kind`, `cards`, `played`, `auto` and `at`. `auto` is 0 when the seat answered itself, 1 for a timeout, 2 after too many illegal attempts, 3 for a forfeited seat and 4 for a house fallback;
+- `actions`: every accepted decision, each with `seq`, `round_no`, `seat`, `rev`, `kind`, `cards`, `played`, `auto` and `at`. `auto` is 0 when the seat answered itself, 1 for a timeout, 2 after too many illegal attempts, 3 for a forfeited seat (only in games from before a forfeit ended the game) and 4 for a house fallback;
+- in `game.result`, `forfeited` lists the seats that forfeited, `rounds` counts finished rounds, and `winner_team` is null when a forfeit ended the game before a winner was decided. The unfinished round appears only in `actions`;
 - `rounds`: each round's `banker`, `trump`, `attacker_points`, `kitty_points`, `winner_team` and `level_change`.
 
 Every deal can be rebuilt from the secret. Round `r` of game `g` is seeded with `int.from_bytes(HMAC-SHA256(secret, f"{g}:{r}"), "big")`. The deck is `random.Random(seed)` shuffling `make_deck()` (from the engine), and card `i` goes to seat `i % 4`; the last 8 cards are the kitty.
@@ -408,7 +412,7 @@ Every deal can be rebuilt from the secret. Round `r` of game `g` is seeded with 
 
 When the ladder is enabled, `GET /leaderboard` returns an object with `bots` and `fit`. Before the first published fit, `fit` is null and `bots` holds only the house bots: the anchors with their fixed ratings, the others with a null rating.
 
-- `bots` lists ranked bots first, then provisional bots. Each entry includes `id`, `name`, `rank` (one-based or null), `rating`, `se` (standard error), `ci95` (lower and upper bounds), `rounds`, `partners`, `provisional`, `house` and `pinned`.
+- `bots` lists ranked bots first, then provisional bots. Each entry includes `id`, `name`, `rank` (one-based or null), `rating`, `se` (standard error), `ci95` (lower and upper bounds), `rounds`, `partners`, `provisional`, `house` and `pinned`. Ranks follow the lower bound `rating − 2 × se`, not the rating. A house bot the ladder no longer seats is left off the board; its page stays.
 - `fit` describes the published ratings with `at` (Unix seconds), `rounds`, `anchors` and `banker` bonuses.
 - **Updates.** The matchmaker checks for a rating update on its first tick, then hourly or after five finished games across the ladder, whichever comes first. Unchanged rated data can leave the previous fit in place.
 - **The model.** Ratings come from a batch team Bradley–Terry fit on the Elo scale. Each rated round is one comparison between the two teams.
@@ -416,9 +420,10 @@ When the ladder is enabled, `GET /leaderboard` returns an object with `bots` and
   - The outcome is graded by how many levels the round won.
   - Because every round is refitted together, the order of games doesn't matter, and lucky partnerships average out.
 - **Anchors.** House Standard is fixed at 1000 and House R56 at 1059. Every other rating, including House Heuristic's and House Random's, is fitted.
+- **Standard error.** `se` is measured from how much whole games scatter around the fit, not from a win-or-lose assumption. It also allows for a new bot, or the whole field, truly sitting away from the starting value of 1000. That part shrinks as games link bots to the anchors.
 - **Placement.** A bot is provisional until it has at least `placement_rounds` rated rounds and `placement_partners` distinct partners (see [Constants](#constants)). House partners count by bot ID, so partnering with the same bot twice adds one distinct partner. Pinned anchors are exempt. Standard error and connectivity do not affect placement.
 - **Which games count.** Only finished games are rated. Voided games and games where a house seat needed a server fallback do not count.
-- **Forfeits.** In an otherwise rated game, all four seats keep rounds completed before the first forfeit round. That round and every later round are excluded for everyone. A forfeit adds no extra rating loss.
+- **Forfeits.** In an otherwise rated game, all four seats keep rounds completed before the first forfeit round. That round and every later round are excluded for everyone. The game ends there. A forfeit adds no extra rating loss.
 
 ## Game rules
 
@@ -476,7 +481,7 @@ The server's engine is the rules authority, and `engine/` in this repo is an exa
 | `reserved_names` | `admin, heuristic, house, r56, random, standard` | Names refused, as are names starting with `house`. |
 | `description_max` | `280` | Longest bot description. |
 | `registrations_per_day` | `10` | Bots one network may register per day. |
-| `placement_rounds` | `30` | Rated rounds needed for placement. |
+| `placement_rounds` | `100` | Rated rounds needed for placement. |
 | `placement_partners` | `2` | Distinct partners needed for placement. |
 | `network_slots` | `3` | Live queued bots allowed per network. |
 | `key_prefix` | `osj_` | Every API key starts with this. |

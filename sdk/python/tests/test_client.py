@@ -141,6 +141,12 @@ def test_status_reads_key_and_url_from_env_file(monkeypatch, tmp_path, capsys):
     assert capsys.readouterr().out.splitlines() == ["Queued.", "Placement: 12 of 30 rounds, 1 of 2 partners."]
 
 
+def test_status_prints_the_place_in_line(monkeypatch, tmp_path, capsys):
+    body = {**PLACING, "queue": {"paused": False, "queued": True, "position": 3}}
+    code, _, _ = _status_against(monkeypatch, tmp_path, body, env={"OPEN_SHENGJI_KEY": "osj_env"})
+    assert code == 0 and capsys.readouterr().out.splitlines()[0] == "Queued, position 3."
+
+
 def test_status_environment_overrides_env_file(monkeypatch, tmp_path):
     code, made, _ = _status_against(monkeypatch, tmp_path, PLACING,
                                     env_file="OPEN_SHENGJI_KEY=osj_file\nOPEN_SHENGJI_URL=http://127.0.0.1:1/api/ladder\n",

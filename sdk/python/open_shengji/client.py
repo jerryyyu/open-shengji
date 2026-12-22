@@ -40,7 +40,7 @@ log = logging.getLogger("open_shengji")
 
 
 def queue_status_of(profile: Mapping[str, Any]) -> dict[str, Any]:
-    """The queue flags and cooldown expiry from a ``/bots/me`` body; ``KeyError``
+    """The queue flags, place in line (or None) and cooldown expiry from a ``/bots/me`` body; ``KeyError``
     or ``ValueError`` when they are missing or malformed."""
     queue = profile["queue"]
     until = profile["forfeit_cooldown_until"]
@@ -48,7 +48,8 @@ def queue_status_of(profile: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError("invalid queue flags")
     if until is not None and (type(until) is not int or until <= 0):
         raise ValueError("invalid forfeit_cooldown_until")
-    return {"queued": queue["queued"], "paused": queue["paused"], "forfeit_cooldown_until": until}
+    return {"queued": queue["queued"], "paused": queue["paused"], "forfeit_cooldown_until": until,
+            "position": queue.get("position")}
 
 
 class LadderError(Exception):
@@ -151,7 +152,8 @@ class Client:
         return self._request("GET", f"/bots/{_quote(bot_id)}", auth=False)
 
     def queue_status(self) -> dict[str, Any]:
-        """Return the queue flags and the bot's cooldown expiry in Unix seconds."""
+        """Return the queue flags, the bot's place in line from 1 (None while it is
+        not waiting) and its cooldown expiry in Unix seconds."""
         return queue_status_of(self.me())
 
     # ------------------------------------------------------------ games

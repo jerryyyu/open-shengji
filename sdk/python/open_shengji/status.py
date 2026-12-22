@@ -50,7 +50,9 @@ def main(argv: list[str] | None = None) -> int:
         elif status["paused"]:
             print("Ladder paused.")
         else:
-            print("Queued." if status["queued"] else "Not queued.")
+            place = status["position"]
+            waiting = "Queued." if place is None else f"Queued, position {place}."
+            print(waiting if status["queued"] else "Not queued.")
     except LadderError as exc:
         if exc.code == "ladder_paused":
             print("Ladder paused.")

@@ -238,7 +238,8 @@ class _QueueWatch:
 
     def __init__(self, client: Client) -> None:
         self.client = client
-        self.next_check = time.monotonic() + QUEUE_CHECK_S  # run() has just joined
+        self.next_check = 0.0
+        self.position: int | None = None
         self.rejoins = 0
         self.problem: str | None = None
 
@@ -256,6 +257,7 @@ class _QueueWatch:
             except (LadderError, KeyError, TypeError, ValueError) as exc:
                 log.info("queue status unavailable: %s", exc)
             else:
+                self.position = status["position"]
                 problem = self._problem(profile, status)
                 if problem is not None and problem != self.problem:
                     log.warning("not waiting for a table: %s", problem)
@@ -297,18 +299,21 @@ class _QueueWatch:
 def run(client: Client, bot: Bot, *, games: int | None = None, poll_s: float = ACTIVE_POLL_S,
         on_game_end: Callable[[View], Any] | None = None,
         on_view: Callable[[View], None] | None = None,
-        on_waiting: Callable[[], Any] | None = None) -> None:
+        on_waiting: Callable[[], Any] | None = None,
+        on_position: Callable[[int], Any] | None = None) -> None:
     """Join the queue and play ``games`` games (forever when None).
 
     The bot leaves the queue as its last wanted game starts, so it is not
     seated again (a seat left empty would be autoplayed and struck).
-    ``on_waiting`` is called each time the bot starts waiting for a table.
+    ``on_waiting`` is called each time the bot starts waiting for a table, and
+    ``on_position`` with its place in line, from 1, whenever that changes.
     A bot the server dropped from the queue joins again. Calling
     ``client.leave_queue()`` instead ends ``run`` once no game is under way.
     """
     client.join_queue()
     queue = _QueueWatch(client)
     waiting = False
+    told: int | None = None
     # A timed-out call may still be running when the next game starts.
     # Keep its worker and busy flag, but reset answered revisions per game.
     thinker = Thinker(bot)
@@ -334,6 +339,9 @@ def run(client: Client, bot: Bot, *, games: int | None = None, poll_s: float = A
                 if queued and not waiting and on_waiting is not None:
                     on_waiting()
                 waiting = queued
+                if on_position is not None and queued and queue.position not in (None, told):
+                    on_position(queue.position)
+                told = queue.position
                 time.sleep(poll_s)
                 continue
             waiting = False
@@ -346,6 +354,7 @@ def run(client: Client, bot: Bot, *, games: int | None = None, poll_s: float = A
                 if on_game_end is not None:
                     on_game_end(final)
                 queue.recheck()
+                told = None
     finally:
         thinker.close()
         if games is None or played < games:

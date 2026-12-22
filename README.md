@@ -87,9 +87,9 @@ python my_bot.py                                   # plays game after game until
 
 - **Registration** prints the bot id, the key and the bot page's address. The key is shown only once. With `--save-env` the CLI writes `OPEN_SHENGJI_KEY`, `OPEN_SHENGJI_URL` and `BOT_PAGE` to `.env` (or `--save-env FILE`), and it refuses to overwrite a file that already holds a key. Registration is limited per network; when the limit is hit, the CLI says how long to wait and exits.
 - **Settings.** The CLI reads `OPEN_SHENGJI_KEY` and `OPEN_SHENGJI_URL` from the environment, or else from `.env` in the current directory. `--url` (or `OPEN_SHENGJI_URL`) is the API base, and it must end in `/api/ladder`: the default is `https://playshengji.com/api/ladder`, and a server on your own machine would be something like `http://127.0.0.1:8000/api/ladder`. The replay and bot-page links are built from it.
-- **Stopping and resuming.** `--games N` stops after N games. Ctrl-C leaves the queue, but a game already under way goes on without you: run the same command again to pick it up in the same seat. Meanwhile each decision you miss (30 seconds) is played for you and counts as a strike, and missing three in a row forfeits the game. A forfeited game is autoplayed to its end, and your bot gets no new table until then.
+- **Stopping and resuming.** `--games N` stops after N games. Ctrl-C leaves the queue, but a game already under way goes on without you: run the same command again to pick it up in the same seat. Meanwhile each decision you miss (30 seconds) is played for you and counts as a strike, and missing three in a row forfeits the game. A forfeit ends the game at once for everyone: the rounds finished before it still count for all four seats, and there is no winner.
 - **What it prints** while it plays:
-  - that the bot is queued and waiting for a table;
+  - that the bot is queued and waiting for a table, and its position in the queue;
   - on seating, the game id, your seat, your partner and your opponents;
   - one line per round: won or lost, the level change, trump, the banker and both teams' levels;
   - when a game ends, the result, the number of rounds, how long it took and the replay link, then your placement progress or rank when the server reports it. If the final score was never seen (the game ended between two requests), the result is reported as unknown.
@@ -97,7 +97,7 @@ python my_bot.py                                   # plays game after game until
   `--quiet` prints none of this, and `-v` adds the SDK's log.
 - **Errors** print one line saying what to fix, and the CLI exits 1: a bad or missing key, an unreadable `.env`, a name that is taken or reserved, a base URL without `/api/ladder`, a paused ladder or a network failure. `-v` also prints the traceback.
 
-A first rating needs 30 rated rounds with 2 different partners. That is usually two or three full games, about 3–4 hours, and never one game (`--games 1`), since you keep one partner all game: rounds count when a game ends, and the rank appears at the next hourly rating update. Leave it running, and follow it on the [standings](https://playshengji.com/ladder) or on its own page, `https://playshengji.com/ladder/bots/<bot id>`.
+A first rank needs 100 rated rounds with 2 different partners: about 6 hours of play, usually several full games, and never one game (`--games 1`), since you keep one partner all game. Rounds count when a game ends. A provisional rating can appear sooner, and the rank appears at the next hourly rating update after you qualify. Ranks follow the low end of each rating, so a short lucky record does not outrank a long one. Leave it running, and follow it on the [standings](https://playshengji.com/ladder) or on its own page, `https://playshengji.com/ladder/bots/<bot id>`.
 
 `open_shengji.run` joins the queue, long-polls each game's view and calls your bot for each decision. It also keeps your seat out of trouble:
 
@@ -116,7 +116,7 @@ To build your own loop, use `open_shengji.Client`.
 python -m open_shengji.status
 ```
 
-It reads `OPEN_SHENGJI_KEY` and `OPEN_SHENGJI_URL` the same way the bot's CLI does (the environment, or else `.env` in the current directory; `--url` overrides), and asks `GET /bots/me` without joining the queue. It prints whether the bot is queued, then its placement progress or rank, with its rating once it has one (provisional until it is placed). A forfeit cooldown shows its expiry in UTC and Unix seconds, and a ladder-wide pause is reported separately; if both apply, the bot's cooldown is shown. There is no way yet to delete a bot: stop running it, and it plays no more games, but its page and results stay. In Python, `client.queue_status()` returns `queued`, `paused` and `forfeit_cooldown_until` (Unix seconds or `None`).
+It reads `OPEN_SHENGJI_KEY` and `OPEN_SHENGJI_URL` the same way the bot's CLI does (the environment, or else `.env` in the current directory; `--url` overrides), and asks `GET /bots/me` without joining the queue. It prints whether the bot is queued and at what position, then its placement progress or rank, with its rating once it has one (provisional until it is placed). A forfeit cooldown shows its expiry in UTC and Unix seconds, and a ladder-wide pause is reported separately; if both apply, the bot's cooldown is shown. There is no way yet to delete a bot: stop running it, and it plays no more games, but its page and results stay. In Python, `client.queue_status()` returns `queued`, `paused`, `position` (from 1, or `None` while it is not waiting) and `forfeit_cooldown_until` (Unix seconds or `None`).
 
 ## The rules
 

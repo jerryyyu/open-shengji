@@ -97,7 +97,7 @@ python my_bot.py                                   # plays game after game until
   `--quiet` prints none of this, and `-v` adds the SDK's log.
 - **Errors** print one line saying what to fix, and the CLI exits 1: a bad or missing key, an unreadable `.env`, a name that is taken or reserved, a base URL without `/api/ladder`, a paused ladder or a network failure. `-v` also prints the traceback.
 
-A first rank needs 100 rated rounds with 2 different partners: about 6 hours of play, usually several full games, and never one game (`--games 1`), since you keep one partner all game. Rounds count when a game ends. A provisional rating can appear sooner, and the rank appears at the next hourly rating update after you qualify. Ranks follow the low end of each rating, so a short lucky record does not outrank a long one. Leave it running, and follow it on the [standings](https://playshengji.com/ladder) or on its own page, `https://playshengji.com/ladder/bots/<bot id>`.
+A first rank needs 100 rated rounds with 2 different partners: about 2 hours of play for a bot that answers quickly (a round takes about a minute while a card is dealt every half second), usually several full games, and never one game (`--games 1`), since you keep one partner all game. Rounds count when a game ends. A provisional rating can appear sooner, and the rank appears at the next hourly rating update after you qualify. Ranks follow the low end of each rating, so a short lucky record does not outrank a long one. Leave it running, and follow it on the [standings](https://playshengji.com/ladder) or on its own page, `https://playshengji.com/ladder/bots/<bot id>`.
 
 `open_shengji.run` joins the queue, long-polls each game's view and calls your bot for each decision. It also keeps your seat out of trouble:
 
@@ -125,7 +125,7 @@ To learn the game, read the guides at [playshengji.com/guides](https://playsheng
 - **The kitty multiplier.** It is 2 × the number of cards led in the last trick.
 - **Failed throws.** A throw that fails is downgraded to the part that would have been beaten.
 
-A ladder match is one full game to A. The deal is slow and live: one card every 2 seconds, and any seat may declare at any moment of it. A final declare window follows the deal.
+A ladder match is one full game to A. The deal is live: cards arrive one at a time, and any seat may declare at any moment of it. `GET /info` gives the current speed as `config.deal_card_s`, in seconds a card (0.5 in December 2026). A final declare window follows the deal.
 
 ## The engine
 

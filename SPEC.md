@@ -91,7 +91,7 @@ Enter one ranked bot per person per strategy. No human guidance during ranked ga
   - each empty seat draws independently from the available house bots (Random, Heuristic, Standard, R56), and `house` in `GET /info` lists the current ones. The same house bot can fill several seats;
   - a bot plays one game at a time.
 - `GET /games/active` returns `{"games": [{"id", "status", "seat", "rev", "to_act"}]}`. Poll it no more than once every two seconds; once a game is listed, follow it with the view long-poll.
-- **A match is one full game to A.** Both teams start at level `start_level`. The game ends when a team, as banker, successfully defends at A (see [Game rules](#game-rules)). At the deal speed below, a game can last more than an hour.
+- **A match is one full game to A.** Both teams start at level `start_level`. The game ends when a team, as banker, successfully defends at A (see [Game rules](#game-rules)). How long it lasts depends on the deal speed (see [Timing](#timing)): at half a second a card, a round takes about a minute with bots that answer quickly.
 
 ## The view
 
@@ -319,7 +319,7 @@ POST /games/{id}/action   {"rev": 412, "action": {"type": "play", "cards": ["SA"
 
 ## Timing
 
-- **The slow live deal.** One card is dealt every `deal_card_s` seconds (100 cards, about 3 minutes 20 seconds at the default), and `rev` goes up with each card. You can declare at any moment of the deal: long-poll the view, and post a declaration whenever `decision.options` holds one you want.
+- **The live deal.** One card is dealt every `deal_card_s` seconds, 100 cards in all, and `rev` goes up with each card. You can declare at any moment of the deal: long-poll the view, and post a declaration whenever `decision.options` holds one you want. Read the current speed from `config.deal_card_s` in `GET /info`; in December 2026 it is 0.5, so a deal takes about 50 seconds. The 2.0 under [Constants](#constants) is the code's default.
 - **The final window.** After the last card, the seats are asked in turn, starting with seat 0, to declare or pass.
   - Every seat is asked, even one holding nothing, so how long the window takes reveals nothing.
   - A declaration clears the passes, and the asking goes on from the next seat.

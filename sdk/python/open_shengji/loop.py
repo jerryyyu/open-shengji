@@ -275,11 +275,13 @@ class _QueueWatch:
         return self._rejoin()
 
     def _rejoin(self) -> str | None:
-        wait = min(REJOIN_MAX_S, QUEUE_CHECK_S * 2**self.rejoins)
+        wait = min(REJOIN_MAX_S, QUEUE_CHECK_S * 2 ** min(self.rejoins, 8))
         self.rejoins += 1
         problem = None
         try:
             if not self.client.rejoin_queue():
+                # the profile just read has neither a queue entry nor a game
+                self.client.leave_confirmed = True
                 return "the bot left the queue"
             log.warning("the bot was no longer queued; joined again")
         except LadderError as exc:
@@ -313,7 +315,7 @@ def run(client: Client, bot: Bot, *, games: int | None = None, poll_s: float = A
     played = 0
     try:
         while games is None or played < games:
-            left = client.left_queue  # read first: a table made before the leave is then in the answer
+            left = client.leave_confirmed  # read first: a table made before the leave is then in the answer
             try:
                 active = client.active_games()
             except LadderError as exc:

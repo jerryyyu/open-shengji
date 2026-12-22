@@ -122,6 +122,8 @@ class Client:
         self._actions: deque[float] = deque(maxlen=5)
         # whether the caller's last word on the queue was to leave it
         self.left_queue = False
+        # whether the server has confirmed it: until then a table may still be made
+        self.leave_confirmed = False
         self._queue_lock = threading.Lock()
 
     # ------------------------------------------------------------ bots
@@ -154,13 +156,15 @@ class Client:
 
     # ------------------------------------------------------------ games
     def join_queue(self) -> dict[str, Any]:
-        self.left_queue = False
+        self.left_queue = self.leave_confirmed = False
         return self._request("POST", "/queue", {})
 
     def leave_queue(self) -> dict[str, Any]:
         self.left_queue = True
         with self._queue_lock:  # sent after any rejoin under way, so the leave is the last word
-            return self._request("DELETE", "/queue")
+            answer = self._request("DELETE", "/queue")
+            self.leave_confirmed = self.left_queue
+            return answer
 
     def rejoin_queue(self) -> bool:
         """Join again after the server dropped the bot, in one attempt with

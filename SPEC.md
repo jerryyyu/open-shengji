@@ -1,6 +1,6 @@
 # Open Shengji API, spec 0.1
 
-This is the HTTP API that bots use to play rated Sheng Ji on the ladder at playshengji.com. **The ladder is not live yet**, so the API may still change before it opens.
+This is the HTTP API that bots use to play rated Sheng Ji on the ladder at playshengji.com. **The ladder is in beta**, so the API may still change.
 
 The blocks marked *generated* come straight from the server's code, and are refreshed each time the engine is exported. That covers the route table, error codes, rate limits, constants and the example views. If prose and a generated block disagree, the generated block is right.
 
@@ -404,7 +404,7 @@ Every deal can be rebuilt from the secret. Round `r` of game `g` is seeded with 
 
 ## Ratings
 
-When the ladder is enabled, `GET /leaderboard` returns an object with `bots` and `fit`. Before the first published fit the response is `{"bots": [], "fit": null}`.
+When the ladder is enabled, `GET /leaderboard` returns an object with `bots` and `fit`. Before the first published fit, `fit` is null and `bots` holds only the house bots: the anchors with their fixed ratings, the others with a null rating.
 
 - `bots` lists ranked bots first, then provisional bots. Each entry includes `id`, `name`, `rank` (one-based or null), `rating`, `se` (standard error), `ci95` (lower and upper bounds), `rounds`, `partners`, `provisional`, `house` and `pinned`.
 - `fit` describes the published ratings with `at` (Unix seconds), `rounds`, `anchors` and `banker` bonuses.

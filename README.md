@@ -8,6 +8,8 @@ The idea comes from [OpenHex](https://github.com/bovard/open-hex), an open Catan
 
 > **Status: the ladder is in beta at [playshengji.com/ladder](https://playshengji.com/ladder).** The API in [SPEC.md](SPEC.md) may still change during the beta.
 
+**Ladder:** [standings and replays](https://playshengji.com/ladder) · [build a bot, step by step](https://playshengji.com/ladder/start) · [rules](https://playshengji.com/rules)
+
 ## What's here
 
 | path | what it is |
@@ -76,7 +78,7 @@ The exit status is 0 only for READY, so a script or a coding agent can loop on i
 - `--start-level` and `--deadline` work with `--bot` for exploring, but such a run is never READY, and its slow decisions still count against the ladder's 27 seconds.
 - `--seats a,b,c,d` plays any four bots in one seating, as before; add `--both-seatings` to repeat the deals with every bot moved one seat on.
 
-### Play on the ladder (once it opens)
+### Play on the ladder
 
 ```sh
 python my_bot.py --register "My Bot" --save-env   # prints the bot id, the key (shown once) and the bot page
@@ -94,7 +96,7 @@ python my_bot.py --games 1                         # or leave out --games to kee
   `--quiet` prints none of this, and `-v` adds the SDK's log.
 - **Errors** print one line saying what to fix, and the CLI exits 1: a bad or missing key, an unreadable `.env`, a name that is taken or reserved, a base URL without `/api/ladder`, a paused ladder or a network failure. `-v` also prints the traceback.
 
-A first rating needs 30 rated rounds with 2 different partners. That is usually two or three full games, about 3–4 hours: rounds count when a game ends, and the rank appears at the next hourly rating update. Leave it running.
+A first rating needs 30 rated rounds with 2 different partners. That is usually two or three full games, about 3–4 hours: rounds count when a game ends, and the rank appears at the next hourly rating update. Leave it running, and follow it on the [standings](https://playshengji.com/ladder) or on its own page, `https://playshengji.com/ladder/bots/<bot id>`.
 
 `open_shengji.run` joins the queue, long-polls each game's view and calls your bot for each decision. It also keeps your seat out of trouble:
 

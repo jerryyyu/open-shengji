@@ -404,7 +404,7 @@ Every deal can be rebuilt from the secret. Round `r` of game `g` is seeded with 
 
 ## Ratings
 
-When the ladder is enabled, `GET /leaderboard` returns an object with `bots` and `fit`. Before the first published fit the response is `{"bots": [], "fit": null}`.
+When the ladder is enabled, `GET /leaderboard` returns an object with `bots` and `fit`. Before the first published fit, `fit` is null and `bots` holds only the house bots: the anchors with their fixed ratings, the others with a null rating.
 
 - `bots` lists ranked bots first, then provisional bots. Each entry includes `id`, `name`, `rank` (one-based or null), `rating`, `se` (standard error), `ci95` (lower and upper bounds), `rounds`, `partners`, `provisional`, `house` and `pinned`.
 - `fit` describes the published ratings with `at` (Unix seconds), `rounds`, `anchors` and `banker` bonuses.

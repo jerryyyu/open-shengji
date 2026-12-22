@@ -192,10 +192,10 @@ def _register(args: argparse.Namespace) -> int:
     if target is not None:
         save_env(target, {KEY_ENV: reg.api_key, URL_ENV: args.url, PAGE_ENV: page})
         print(f"Saved {KEY_ENV}, {URL_ENV} and {PAGE_ENV} to {target}.")
-        print(f"Next: python {script} --games 1")
+        print(f"Next: python {script}")
     else:
         url = "" if args.url == DEFAULT_BASE_URL else f" {URL_ENV}={args.url}"
-        print(f"Next: {KEY_ENV}=<the key above>{url} python {script} --games 1")
+        print(f"Next: {KEY_ENV}=<the key above>{url} python {script}")
         print("Or register with --save-env to keep the key in .env.")
     return 0
 
@@ -254,7 +254,8 @@ def placement(me: dict[str, Any]) -> str | None:
             continue
         goal = target.get(unit)
         noun = unit if (goal or have) != 1 else unit[:-1]
-        parts.append(f"{have} of {goal} {noun}" if goal else f"{have} {noun}, {needed.get(unit, 0)} more needed")
-    if not needed.get("rounds") and not needed.get("partners"):
-        return "Placement: " + ", ".join(parts) + "; ranked at the next rating update."
-    return "Placement: " + ", ".join(parts) + "."
+        parts.append(f"{min(have, goal)} of {goal} {noun}" if goal else f"{have} {noun}, {needed.get(unit, 0)} more needed")
+    done = not needed.get("rounds") and not needed.get("partners")
+    rating = (me.get("standing") or {}).get("rating")
+    return ("Placement: " + ", ".join(parts) + ("; ranked at the next rating update." if done else ".")
+            + (f" Provisional rating {rating:.0f}." if isinstance(rating, (int, float)) else ""))

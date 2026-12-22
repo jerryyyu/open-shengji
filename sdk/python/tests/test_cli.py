@@ -204,6 +204,7 @@ def test_registration_prints_id_key_and_page_and_saves_env(monkeypatch, tmp_path
     assert 'Registered "Ann" (b_new).' in out
     assert "Key (shown once, keep it secret): osj_secret" in out
     assert "Bot page: http://127.0.0.1:8619/ladder/bots/b_new" in out
+    assert "Next: python " in out and "--games" not in out
     saved = cli.read_env_file(tmp_path / ".env")
     assert saved == {"OTHER": "1", "OPEN_SHENGJI_KEY": "osj_secret", "OPEN_SHENGJI_URL": url,
                      "BOT_PAGE": "http://127.0.0.1:8619/ladder/bots/b_new"}
@@ -238,7 +239,11 @@ def test_placement_line():
     assert cli.placement({"bot": {}}) is None
     done = {"rank": None, "rounds": 31, "partners": 3, "placement_target": {"rounds": 30, "partners": 3},
             "placement_needed": {"rounds": 0, "partners": 0}}
-    assert cli.placement(done) == "Placement: 31 of 30 rounds, 3 of 3 partners; ranked at the next rating update."
+    assert cli.placement(done) == "Placement: 30 of 30 rounds, 3 of 3 partners; ranked at the next rating update."
+    extra = {**done, "partners": 4, "placement_needed": {"rounds": 0, "partners": 0}, "standing": {"rating": 932.8}}
+    assert cli.placement(extra) == ("Placement: 30 of 30 rounds, 3 of 3 partners; ranked at the next rating update. "
+                                    "Provisional rating 933.")
+    assert "rating 9" not in str(cli.placement({**done, "standing": {"rating": None}}))
     no_target = {"rank": None, "rounds": 5, "partners": 1, "placement_needed": {"rounds": 25, "partners": 2}}
     assert cli.placement(no_target) == "Placement: 5 rounds, 25 more needed, 1 partner, 2 more needed."
 

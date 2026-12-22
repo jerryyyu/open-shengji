@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import random
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -119,6 +120,9 @@ class Client:
         self._open = opener
         self._views: deque[float] = deque(maxlen=10)
         self._actions: deque[float] = deque(maxlen=5)
+        # whether the caller's last word on the queue was to leave it
+        self.left_queue = False
+        self._queue_lock = threading.Lock()
 
     # ------------------------------------------------------------ bots
     def register(self, name: str, description: str = "") -> Registration:
@@ -136,8 +140,13 @@ class Client:
         self.key = body["api_key"]
         return str(body["api_key"])
 
-    def me(self) -> dict[str, Any]:
-        return self._request("GET", "/bots/me")
+    def me(self, *, attempts: int | None = None) -> dict[str, Any]:
+        """The bot's own record. ``attempts`` overrides the client's retry count."""
+        return self._request("GET", "/bots/me", attempts=attempts)
+
+    def bot(self, bot_id: str) -> dict[str, Any]:
+        """A bot's public page: its published ``standing`` and recent games."""
+        return self._request("GET", f"/bots/{_quote(bot_id)}", auth=False)
 
     def queue_status(self) -> dict[str, Any]:
         """Return the queue flags and the bot's cooldown expiry in Unix seconds."""
@@ -145,10 +154,22 @@ class Client:
 
     # ------------------------------------------------------------ games
     def join_queue(self) -> dict[str, Any]:
+        self.left_queue = False
         return self._request("POST", "/queue", {})
 
     def leave_queue(self) -> dict[str, Any]:
-        return self._request("DELETE", "/queue")
+        self.left_queue = True
+        with self._queue_lock:  # sent after any rejoin under way, so the leave is the last word
+            return self._request("DELETE", "/queue")
+
+    def rejoin_queue(self) -> bool:
+        """Join again after the server dropped the bot, in one attempt with
+        no retries. False, sending nothing, once ``leave_queue`` was called."""
+        with self._queue_lock:
+            if self.left_queue:
+                return False
+            self._request("POST", "/queue", {}, attempts=1)
+            return True
 
     def active_games(self) -> list[dict[str, Any]]:
         return list(self._request("GET", "/games/active")["games"])
@@ -190,7 +211,8 @@ class Client:
     def _request(self, method: str, path: str, body: object = None, *, params: Mapping[str, str] | None = None,
                  auth: bool = True, idempotent: bool = True, timeout_s: float | None = None,
                  window: tuple[deque[float], float, float] | None = None, max_sleep_s: float | None = None,
-                 not_after: float | None = None) -> Any:
+                 not_after: float | None = None, attempts: int | None = None) -> Any:
+        attempts = attempts or self.retry.attempts
         url = self.base_url + path + (f"?{urllib.parse.urlencode(params)}" if params else "")
         headers = {"Accept": "application/json", "User-Agent": USER_AGENT}
         data = None
@@ -224,7 +246,7 @@ class Client:
                 return self._once(method, url, data, headers, timeout_s or self.timeout_s)
             except LadderError as exc:
                 last = exc
-                retry_wait = self._wait_for(exc, attempt)
+                retry_wait = self._wait_for(exc, attempt) if attempt + 1 < attempts else None
                 if retry_wait is None:
                     raise
                 # Retry-After is a floor: the server refuses an earlier attempt.
@@ -232,7 +254,7 @@ class Client:
                     retry_wait = min(retry_wait, max_sleep_s)
                 wait = retry_wait
             except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
-                if not idempotent or attempt + 1 >= self.retry.attempts:
+                if not idempotent or attempt + 1 >= attempts:
                     raise LadderError(0, "network_error", str(exc)) from exc
                 last = LadderError(0, "network_error", str(exc))
                 wait = self.retry.backoff(attempt)
@@ -241,9 +263,7 @@ class Client:
             attempt += 1
 
     def _wait_for(self, exc: LadderError, attempt: int) -> float | None:
-        """Seconds to wait before retrying ``exc``, or None to give up."""
-        if attempt + 1 >= self.retry.attempts:
-            return None
+        """Seconds to wait before retrying ``exc``, or None when a retry cannot help."""
         if exc.status == 429:
             if exc.retry_after is None:
                 return self.retry.backoff(attempt)

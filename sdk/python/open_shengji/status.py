@@ -40,7 +40,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Check --url or {URL_ENV}: {exc} (got {args.url}).", file=sys.stderr)
         return 1
     try:
-        profile = Client(key, base_url=args.url, retry=Retry(attempts=1)).me()
+        client = Client(key, base_url=args.url, retry=Retry(attempts=1))
+        profile = client.me()
         status = queue_status_of(profile)
         until = status["forfeit_cooldown_until"]
         if until is not None:
@@ -59,6 +60,11 @@ def main(argv: list[str] | None = None) -> int:
     except (KeyError, TypeError, ValueError, OverflowError, OSError):
         print("Queue status unavailable.", file=sys.stderr)
         return 1
+    try:
+        if "standing" not in profile:  # the rating is on the bot's public page only
+            profile = {**profile, "standing": client.bot(profile["bot"]["id"])["standing"]}
+    except (LadderError, KeyError, TypeError, ValueError, OSError):
+        pass
     try:
         line = placement(profile)
     except (KeyError, TypeError, ValueError, AttributeError):

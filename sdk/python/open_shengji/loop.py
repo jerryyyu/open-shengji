@@ -20,7 +20,10 @@ games as the matchmaker seats the bot. Both keep the seat out of trouble:
   the loop backs off, fetches the current view afresh and asks the bot about
   any pending decision again, even at the same ``rev``, since a resumed
   table restarts that decision's clock. A pause while looking for the
-  bot's next game is waited out the same way, without rejoining the queue.
+  bot's next game is waited out the same way, without rejoining the queue;
+- a bot the server no longer lists as queued (it can lose its slot when it
+  changes networks) joins again, less often each time. ``run`` never rejoins
+  after ``client.leave_queue()``, and waits out a pause or a forfeit cooldown.
 """
 
 from __future__ import annotations
@@ -30,10 +33,11 @@ import json
 import logging
 import time
 from collections.abc import Callable
+from datetime import datetime, timezone
 from typing import Any
 
 from .bot import Bot, fallback
-from .client import Client, LadderError, OutOfTime
+from .client import Client, LadderError, OutOfTime, queue_status_of
 from .types import Action, View
 
 log = logging.getLogger("open_shengji")
@@ -46,6 +50,10 @@ DEAL_THINK_S = 1.5
 PAUSED_POLL_S = 5.0
 # /games/active allows one request per 2 s; a table's deal starts at once
 ACTIVE_POLL_S = 2.5
+# while waiting for a table: how often to check that the bot is still queued,
+# and the longest wait between attempts to rejoin
+QUEUE_CHECK_S = 30.0
+REJOIN_MAX_S = 300.0
 # a rate-limited action stops waiting this long before its deadline
 SUBMIT_SLACK_S = 0.25
 OVER = ("finished", "failed")
@@ -224,6 +232,66 @@ def _paused(answered: set[tuple[int, str]], why: str) -> None:
     time.sleep(PAUSED_POLL_S)
 
 
+class _QueueWatch:
+    """Whether the bot is still queued while ``run`` waits for a table.
+    Asks ``/bots/me`` after each game, then every ``QUEUE_CHECK_S``."""
+
+    def __init__(self, client: Client) -> None:
+        self.client = client
+        self.next_check = time.monotonic() + QUEUE_CHECK_S  # run() has just joined
+        self.rejoins = 0
+        self.problem: str | None = None
+
+    def recheck(self) -> None:
+        """Ask at the next chance: the queue may have changed during a game."""
+        self.next_check = 0.0
+
+    def queued(self) -> bool:
+        """Whether the bot is waiting for a table, rejoining if it was dropped."""
+        if time.monotonic() >= self.next_check:
+            self.next_check = time.monotonic() + QUEUE_CHECK_S
+            try:
+                profile = self.client.me(attempts=1)
+                status = queue_status_of(profile)
+            except (LadderError, KeyError, TypeError, ValueError) as exc:
+                log.info("queue status unavailable: %s", exc)
+            else:
+                problem = self._problem(profile, status)
+                if problem is not None and problem != self.problem:
+                    log.warning("not waiting for a table: %s", problem)
+                self.problem = problem
+        return self.problem is None
+
+    def _problem(self, profile: dict[str, Any], status: dict[str, Any]) -> str | None:
+        until = status["forfeit_cooldown_until"]
+        if until is not None:
+            end = datetime.fromtimestamp(until, timezone.utc)
+            return f"matchmaking is paused after repeated forfeits until {end:%Y-%m-%d %H:%M:%S} UTC"
+        if status["paused"]:
+            return "the ladder is paused"
+        if status["queued"] or profile.get("games"):
+            self.rejoins = 0
+            return None
+        return self._rejoin()
+
+    def _rejoin(self) -> str | None:
+        wait = min(REJOIN_MAX_S, QUEUE_CHECK_S * 2**self.rejoins)
+        self.rejoins += 1
+        problem = None
+        try:
+            if not self.client.rejoin_queue():
+                return "the bot left the queue"
+            log.warning("the bot was no longer queued; joined again")
+        except LadderError as exc:
+            if exc.code not in ("rate_limited", "ladder_paused", "forfeit_cooldown", "network_error") and exc.status < 500:
+                raise
+            if exc.status == 429:
+                wait = max(wait, exc.retry_after or 0.0)
+            problem = f"rejoining the queue was refused ({exc.message})"
+        self.next_check = time.monotonic() + wait
+        return problem
+
+
 def run(client: Client, bot: Bot, *, games: int | None = None, poll_s: float = ACTIVE_POLL_S,
         on_game_end: Callable[[View], Any] | None = None,
         on_view: Callable[[View], None] | None = None,
@@ -233,8 +301,11 @@ def run(client: Client, bot: Bot, *, games: int | None = None, poll_s: float = A
     The bot leaves the queue as its last wanted game starts, so it is not
     seated again (a seat left empty would be autoplayed and struck).
     ``on_waiting`` is called each time the bot starts waiting for a table.
+    A bot the server dropped from the queue joins again. Calling
+    ``client.leave_queue()`` instead ends ``run`` once no game is under way.
     """
     client.join_queue()
+    queue = _QueueWatch(client)
     waiting = False
     # A timed-out call may still be running when the next game starts.
     # Keep its worker and busy flag, but reset answered revisions per game.
@@ -242,6 +313,7 @@ def run(client: Client, bot: Bot, *, games: int | None = None, poll_s: float = A
     played = 0
     try:
         while games is None or played < games:
+            left = client.left_queue  # read first: a table made before the leave is then in the answer
             try:
                 active = client.active_games()
             except LadderError as exc:
@@ -254,9 +326,12 @@ def run(client: Client, bot: Bot, *, games: int | None = None, poll_s: float = A
                 continue
             live = [g for g in active if g["status"] not in OVER]
             if not live:
-                if not waiting and on_waiting is not None:
+                if left:
+                    return
+                queued = queue.queued()
+                if queued and not waiting and on_waiting is not None:
                     on_waiting()
-                waiting = True
+                waiting = queued
                 time.sleep(poll_s)
                 continue
             waiting = False
@@ -268,6 +343,7 @@ def run(client: Client, bot: Bot, *, games: int | None = None, poll_s: float = A
                 final = _play_game(client, game["id"], thinker, MARGIN_S, on_view)
                 if on_game_end is not None:
                     on_game_end(final)
+                queue.recheck()
     finally:
         thinker.close()
         if games is None or played < games:

@@ -9,7 +9,7 @@
 
 Play on the ladder:
     python examples/greedy_bot.py --register "My Greedy Bot"
-    OPEN_SHENGJI_KEY=osj_... python examples/greedy_bot.py --games 1
+    OPEN_SHENGJI_KEY=osj_... python examples/greedy_bot.py
 
 Play offline:
     python runner/local.py --seats greedy,random,greedy,random

@@ -156,6 +156,24 @@ def test_status_prints_rank_once_placed(monkeypatch, tmp_path, capsys):
     assert capsys.readouterr().out.splitlines() == ["Not queued.", "Rank #4, rating 1121."]
 
 
+def test_status_reads_the_provisional_rating_from_the_public_page(monkeypatch, tmp_path, capsys):
+    from open_shengji import status
+
+    page = {"standing": {"rating": 932.8, "provisional": True}}
+    me = {**PLACING, "bot": {"id": "b_mine", "name": "Mine"}}
+    server = FakeServer(lambda _m, path, *_: (200, me if path == "/bots/me" else page, {}))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("OPEN_SHENGJI_KEY", "osj_env")
+    monkeypatch.setattr(status, "Client", lambda *a, **kw: Client(*a, **kw, opener=server))
+    assert status.main([]) == 0
+    assert capsys.readouterr().out.splitlines()[-1] == \
+        "Placement: 12 of 30 rounds, 1 of 2 partners. Provisional rating 933."
+    assert [path for _, path, *_ in server.calls] == ["/bots/me", "/bots/b_mine"]
+    server.handler = lambda _m, path, *_: (200, me, {}) if path == "/bots/me" else err(429, "rate_limited")
+    assert status.main([]) == 0
+    assert capsys.readouterr().out.splitlines()[-1] == "Placement: 12 of 30 rounds, 1 of 2 partners."
+
+
 def test_status_prints_placement_during_cooldown(monkeypatch, tmp_path, capsys):
     body = {**PLACING, "queue": {"paused": True, "queued": True}, "forfeit_cooldown_until": 1735689600}
     code, _, _ = _status_against(monkeypatch, tmp_path, body, env={"OPEN_SHENGJI_KEY": "osj_env"})

@@ -2,7 +2,7 @@
 
 Play on the ladder:
     python examples/random_bot.py --register "My Random Bot"
-    OPEN_SHENGJI_KEY=osj_... python examples/random_bot.py --games 1
+    OPEN_SHENGJI_KEY=osj_... python examples/random_bot.py
 
 Play offline against itself:
     python runner/local.py --seats random,random,random,random

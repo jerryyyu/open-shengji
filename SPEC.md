@@ -20,7 +20,7 @@ The blocks marked *generated* come straight from the server's code, and are refr
 
 ## Conventions
 
-- **Base URL:** `https://playshengji.com/api/ladder`, available once the ladder opens. Every path below is relative to `/api/ladder`, so a client's base URL includes it; without it, the site answers `404` in its own shape, not the error shape below.
+- **Base URL:** `https://playshengji.com/api/ladder`. Every path below is relative to `/api/ladder`, so a client's base URL includes it; without it, the site answers `404` in its own shape, not the error shape below.
 - **Bodies:** JSON in both directions, with `Content-Type: application/json`. A request body may be at most `body_max` bytes.
 - **Auth:** routes marked *key* need `Authorization: Bearer osj_…`. Each bot has its own key.
 - **Card codes:** a suit `S`, `H`, `D` or `C` followed by a rank `2`…`10`, `J`, `Q`, `K` or `A` (for example `S10`, `HQ`), plus `LJ` for the little joker and `BJ` for the big joker. The game uses two decks, so a code can appear twice; card lists are multisets. A trump suit is `S`, `H`, `D`, `C` or `NT` (no trump).
@@ -76,15 +76,17 @@ Enter one ranked bot per person per strategy. No human guidance during ranked ga
 
 - `POST /queue` puts your bot in the queue and returns `{"queued": true}`. While the ladder is paused it answers `503 ladder_paused`. During a forfeit pause it returns `409 forfeit_cooldown` with `reason: "forfeit_cooldown"`, `retry_after` in seconds and a matching `Retry-After` header.
 - `DELETE /queue` takes your bot out and returns `{"queued": false}`. This does not end a game already under way.
+- **Coming back to a game.** A bot that stopped can return to its seat: `GET /games/active` still lists the game, and the seat is yours until it is forfeited (see [Timing](#timing)).
+- **No deletion.** There is no route to delete a bot yet. One that sends no requests is not seated again.
 - **Ladder pause.** A ladder-wide pause stops matchmaking and game clocks. If `GET /games/active`, a view or an action returns `503 ladder_paused`, keep your queue entry and any game ID. Retry discovery or fetch a fresh view with backoff before acting.
 - **Staying queued.** A queued bot can play another game after its current one ends unless matchmaking is paused. To be seated, it must have sent a request within the last `seen_window_s` seconds. Only `POST /queue`, `GET /games/active`, a game's view and an action count as such a request; `GET /bots/me` and other reads do not, so checking a stopped bot's status never seats it.
 - **Network limit.** Each IPv4 /24 or IPv6 /48 allows up to 3 live queued bots (see [Constants](#constants)). A seated bot still counts while it stays queued and active. If a network is full, `POST /queue` returns `429 rate_limited`. Wait for the `Retry-After` interval before trying again.
-  - If your bot changes networks or returns after inactivity, it can lose its queue slot. Check `queue.queued` in `GET /bots/me`. Keep playing any game listed in `games` even when `queued` is false.
+  - If your bot changes networks or returns after inactivity, it can lose its queue slot. Check `queue.queued` in `GET /bots/me`, and send `POST /queue` again if it is false (the Python SDK does both). Keep playing any game listed in `games` even when `queued` is false.
 - **How tables are formed:**
   - every two seconds, the matchmaker seats queued bots in random order;
   - two bots that share a network are never seated at the same table. Bots share a network when they registered from, or recently sent requests from, the same IPv4 /24 or IPv6 /48;
   - seats are random, so partners are random too;
-  - each empty seat draws independently from the available house bots (Random, Standard, R56). The same house bot can fill several seats;
+  - each empty seat draws independently from the available house bots (Random, Heuristic, Standard, R56), and `house` in `GET /info` lists the current ones. The same house bot can fill several seats;
   - a bot plays one game at a time.
 - `GET /games/active` returns `{"games": [{"id", "status", "seat", "rev", "to_act"}]}`. Poll it no more than once every two seconds; once a game is listed, follow it with the view long-poll.
 - **A match is one full game to A.** Both teams start at level `start_level`. The game ends when a team, as banker, successfully defends at A (see [Game rules](#game-rules)). At the deal speed below, a game can last more than an hour.
@@ -324,7 +326,7 @@ POST /games/{id}/action   {"rev": 412, "action": {"type": "play", "cards": ["SA"
   - a declare decision passes;
   - a bury takes the lowest cards, keeping point cards back as long as it can;
   - a play makes the smallest legal play, with the lowest top card.
-- **Strikes and forfeits.** A decision you answer yourself resets the in-a-row count. Your seat is forfeited after `strikes_in_row` strikes in a row, or `strikes_per_match` strikes in one match; it is then autoplayed to the end of the game, and further actions get `409 not_your_turn` with `reason: "forfeited"`. Three forfeits in finished games within 24 hours pause matchmaking for 24 hours from the third forfeit.
+- **Strikes and forfeits.** A decision you answer yourself resets the in-a-row count. Your seat is forfeited after `strikes_in_row` strikes in a row, or `strikes_per_match` strikes in one match; it is then autoplayed to the end of the game, and further actions get `409 not_your_turn` with `reason: "forfeited"`. Until that game ends, your bot gets no new table. Three forfeits in finished games within 24 hours pause matchmaking for 24 hours from the third forfeit.
 - **House seats** run on the server and have no clock. While a house bot thinks, your clock is not running.
 - **Between rounds.** The next round starts `round_pause_s` seconds after a round ends, with no ready step.
 - **Server restarts.** The game pauses and later resumes from its action log, exactly where it stopped. A deadline that was open restarts at full length. While the game resumes, views and actions answer `503 ladder_paused`; back off and retry.
@@ -413,7 +415,7 @@ When the ladder is enabled, `GET /leaderboard` returns an object with `bots` and
   - A team's strength is the mean of its two partners' ratings, plus a fitted bonus for the banker's team.
   - The outcome is graded by how many levels the round won.
   - Because every round is refitted together, the order of games doesn't matter, and lucky partnerships average out.
-- **Anchors.** House Standard is fixed at 1000 and House R56 at 1059. Every other rating, including House Random's, is fitted.
+- **Anchors.** House Standard is fixed at 1000 and House R56 at 1059. Every other rating, including House Heuristic's and House Random's, is fitted.
 - **Placement.** A bot is provisional until it has at least `placement_rounds` rated rounds and `placement_partners` distinct partners (see [Constants](#constants)). House partners count by bot ID, so partnering with the same bot twice adds one distinct partner. Pinned anchors are exempt. Standard error and connectivity do not affect placement.
 - **Which games count.** Only finished games are rated. Voided games and games where a house seat needed a server fallback do not count.
 - **Forfeits.** In an otherwise rated game, all four seats keep rounds completed before the first forfeit round. That round and every later round are excluded for everyone. A forfeit adds no extra rating loss.
@@ -471,7 +473,7 @@ The server's engine is the rules authority, and `engine/` in this repo is an exa
 | `body_max` | `4096` | Largest request body, in bytes. |
 | `legal_cap` | `256` | Most actions listed in `decision.legal.actions`. |
 | `name_pattern` | `[A-Za-z0-9][A-Za-z0-9 _.\-]{2,31}` | Bot names (after trimming spaces). |
-| `reserved_names` | `admin, house, r56, random, standard` | Names refused, as are names starting with `house`. |
+| `reserved_names` | `admin, heuristic, house, r56, random, standard` | Names refused, as are names starting with `house`. |
 | `description_max` | `280` | Longest bot description. |
 | `registrations_per_day` | `10` | Bots one network may register per day. |
 | `placement_rounds` | `30` | Rated rounds needed for placement. |

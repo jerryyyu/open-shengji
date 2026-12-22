@@ -70,6 +70,9 @@ class Progress:
     def waiting(self) -> None:
         self.say("Queued. Waiting for a table...")
 
+    def position(self, place: int) -> None:
+        self.say(f"Position in the queue: {place}.")
+
     def view(self, view: View) -> None:
         if view.get("game_id") != self.game_id:
             self._seat(view)
@@ -99,7 +102,12 @@ class Progress:
         else:
             won = view["match"].get("games_won") if "match" in view else None
             team = self.you % 2
-            if isinstance(won, list) and len(won) == 2 and won[0] != won[1]:
+            gone = [self._who(seat) for seat in view.get("forfeited") or ()]
+            if gone and (not isinstance(won, list) or won == [0, 0]):
+                done = len(self.reported)
+                line = (f"Game over: {' and '.join(gone)} forfeited, so there is no winner. "
+                        f"{_plural(done, 'finished round')} counted, in {took}. Replay: {url}")
+            elif isinstance(won, list) and len(won) == 2 and won[0] != won[1]:
                 outcome = "won" if won[team] > won[1 - team] else "lost"
                 rounds = view["match"]["round_no"]
                 seen_all = not self.inferred and self.reported == set(range(1, rounds + 1))

@@ -223,7 +223,7 @@ def _play(bot: Bot, args: argparse.Namespace, key: str | None, say: Callable[[st
             say(line)
 
     run(client, bot, games=args.games, on_view=_guarded(progress.view), on_game_end=_guarded(ended),
-        on_waiting=_guarded(progress.waiting))
+        on_waiting=_guarded(progress.waiting), on_position=_guarded(progress.position))
     return 0
 
 

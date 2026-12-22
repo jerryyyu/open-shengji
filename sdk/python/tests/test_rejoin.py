@@ -168,3 +168,19 @@ def test_the_wait_between_rejoins_stays_capped_after_a_thousand_tries(clock):  #
         clock.t = start
         assert watch.queued() is False
         assert watch.next_check == start + wait
+
+
+def test_the_place_in_line_is_told_when_it_changes_and_again_after_a_game(clock):  # noqa: F811
+    ladder = Ladder(clock, seat_at=[100], stop_at=200)
+
+    def handler(method, path, params, body):
+        status, answer, headers = ladder(method, path, params, body)
+        if path == "/bots/me":
+            answer["queue"]["position"] = 4 if clock.now() < 40 else 2
+        return status, answer, headers
+
+    client, _ = client_for(clock, handler)
+    places: list[int] = []
+    with pytest.raises(KeyboardInterrupt):
+        run(client, FixedBot({}), on_position=places.append)
+    assert places == [4, 2, 2]

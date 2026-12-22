@@ -20,7 +20,7 @@ The blocks marked *generated* come straight from the server's code, and are refr
 
 ## Conventions
 
-- **Base URL:** `https://playshengji.com/api/ladder`, available once the ladder opens. Every path below is relative to `/api/ladder`, so a client's base URL includes it; without it, the site answers `404` in its own shape, not the error shape below.
+- **Base URL:** `https://playshengji.com/api/ladder`. Every path below is relative to `/api/ladder`, so a client's base URL includes it; without it, the site answers `404` in its own shape, not the error shape below.
 - **Bodies:** JSON in both directions, with `Content-Type: application/json`. A request body may be at most `body_max` bytes.
 - **Auth:** routes marked *key* need `Authorization: Bearer osj_…`. Each bot has its own key.
 - **Card codes:** a suit `S`, `H`, `D` or `C` followed by a rank `2`…`10`, `J`, `Q`, `K` or `A` (for example `S10`, `HQ`), plus `LJ` for the little joker and `BJ` for the big joker. The game uses two decks, so a code can appear twice; card lists are multisets. A trump suit is `S`, `H`, `D`, `C` or `NT` (no trump).

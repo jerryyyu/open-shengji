@@ -275,13 +275,17 @@ def test_a_game_over_without_its_final_score_is_a_result_unknown():
     assert "result unknown" in progress.game_over(game_view("g_1", 8, 3, phase="over", status="finished"))
 
 
-def test_a_forfeited_game_says_who_gave_up_and_what_counted(monkeypatch, tmp_path, capsys):
-    views = two_round_game("g_1")[:3] + [
+@pytest.mark.parametrize("first_seen", [0, 2])
+def test_a_forfeited_game_says_who_gave_up_and_claims_no_count(monkeypatch, tmp_path, capsys, first_seen):
+    # joined from the start, or late with an earlier round unseen: the SDK cannot know how many rounds count
+    views = two_round_game("g_1")[first_seen:3] + [
         {**game_view("g_1", 4, 2, status="finished", levels=("4", "2")), "forfeited": [3]}]
     install(monkeypatch, tmp_path, ladder({"g_1": views}))
     assert cli.main(FixedBot({}), ["--games", "1"]) == 0
     out = capsys.readouterr().out
-    assert "Game over: Greedy (opponent) forfeited, so there is no winner. 1 finished round counted, in " in out
+    [line] = [x for x in out.splitlines() if x.startswith("Game over")]
+    assert line.startswith("Game over: Greedy (opponent) forfeited, so there is no winner, in ")
+    assert "/ladder/games/g_1" in line and "round" not in line
 
 
 def test_a_complete_final_score_names_the_winner_for_either_team():

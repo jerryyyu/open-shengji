@@ -51,10 +51,13 @@ class World:
         self.last_look = self.last_good_look = -99.0
         self.answered = 0.0                     # when the last request was over
         self.stopped = False
-        self.may_be_queued = False              # as far as the bot can know, by its own requests to join
+        self.may_be_queued = True               # as far as the bot can know: an earlier run may have joined
         self.left = False                       # the bot knows it is out of the queue
         self.blind = False                      # a look failed since the bot joined, and none has worked since
         self.missed = 0                         # times a look then found no game: one may have come and gone
+        self.unseen: set[str] = set()           # games that ran since the last look that worked, and that the bot never viewed
+        self.lost = 0                           # times such a game was gone after a failed look. This is the truth, whatever
+        self.failed_look = False                # the bot can know, so a wrong idea of that cannot hide it.
         self.told = 0                           # how often the bot said so
         self.done = False                       # no further game is wanted
         self.must_leave = False
@@ -70,6 +73,7 @@ class World:
     def make_table(self) -> None:
         self.made += 1
         self.live = f"g{self.made}"
+        self.unseen.add(self.live)
         self.log.append(f"        ({self.live} is made)")
 
     def happen(self) -> None:
@@ -189,6 +193,11 @@ class World:
 
     def after_look(self, answer: Any, *, paused: bool) -> None:
         """What the bot can know after a look. ``answer`` is None if it did not work."""
+        self.failed_look |= answer is None and not paused
+        if answer is not None:
+            self.unseen -= self.views.keys()
+            self.lost += self.failed_look and not answer["games"] and bool(self.unseen)
+            self.unseen, self.failed_look = {self.live} - {None}, False
         if answer is None:
             self.blind |= self.may_be_queued and not paused
             return
@@ -212,7 +221,7 @@ class World:
             self.wrong(f"settled, but {self.live} is still being played")
         if self.blind:
             self.wrong("settled, although the last look failed")
-        if self.told < self.missed:
+        if self.told < max(self.missed, self.lost):
             self.wrong("a game may have been missed, and the bot did not say so")
 
 

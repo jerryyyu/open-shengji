@@ -154,7 +154,10 @@ def test_a_seat_is_played_or_reported(ladder, capfd, play, failure, request_, fi
     play(ladder.url)
     out, err = capfd.readouterr()
     assert settled_or_said(ladder, out + err), (ladder.calls, out, err)
-    if play is play_example and first == last:
+    if play is play_example and first == last == 1 and request_ == "GET /games/active":
+        # it may have been queued by an earlier run, and seated during that look; so it stops without joining
+        assert "may have been missed" in err and "POST /queue" not in ladder.calls and ladder.calls[-1] == "GET /games/active"
+    elif play is play_example and first == last:
         # one bad answer, whatever it was, costs neither the seat nor a second join
         assert ladder.over and NOTE not in err, (ladder.calls, out, err)
         assert ladder.calls.count("POST /queue") == 1

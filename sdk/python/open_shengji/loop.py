@@ -333,7 +333,8 @@ class _Run:
         self.seen: set[str] = set()     # games this run was seated in
         self.ended: set[str] = set()
         self.joined = False             # it asked to join and has not asked to leave since
-        self.may_be_seated = False      # it asked to join, and no look since a confirmed leave has cleared that up
+        # From the start, since an earlier run may have joined, until a look after a confirmed leave has cleared it up
+        self.may_be_seated = True
         self.blind = False              # a look failed since then
         self.waiting = False
         self.told: int | None = None

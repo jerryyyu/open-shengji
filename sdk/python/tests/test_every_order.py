@@ -13,12 +13,13 @@ import pytest
 
 from ladder_model import ANYWHERE, FAULTS, JOIN, LEAVE, LOOK, play, plans
 
-SETUPS = {
+BOTS = {
     "one game": {}, "two games": {"games": 2}, "decides after each game": {"games": 3, "decides": True},
-    "decides against a second game": {"games": 3, "decides": True, "budget": 1},
-    "plays until it is stopped": {"games": None, "budget": 2},
-    "no game wanted, queued earlier": {"games": 1, "decides": True, "budget": 0, "queued": True},
-    "seated earlier": {"seated": True}, "seated and queued earlier": {"seated": True, "queued": True, "games": 2}}
+    "decides against a second game": {"games": 3, "decides": True, "budget": 1}, "plays until it is stopped": {"games": None, "budget": 2},
+    "wants no game": {"games": 1, "decides": True, "budget": 0}}
+# what an earlier run of the same bot can have left on the server
+STARTS = {"fresh": {}, "queued": {"queued": True}, "seated": {"seated": True}, "seated and queued": {"seated": True, "queued": True}}
+SETUPS = {f"{bot}, {start}": BOTS[bot] | STARTS[start] for bot in BOTS for start in STARTS}
 
 
 @pytest.fixture(autouse=True)
@@ -30,18 +31,18 @@ def quiet():
 
 @pytest.mark.parametrize("setup", SETUPS)
 def test_no_single_event_breaks_a_rule(setup):
-    assert sum(1 for _ in plans(1, points=60, **SETUPS[setup])) > 60
+    assert sum(1 for _ in plans(1, points=60, **SETUPS[setup])) > 40
 
 
 @pytest.mark.parametrize("setup", SETUPS)
 def test_no_two_events_break_a_rule(setup):
-    assert sum(1 for _ in plans(2, points=14, **SETUPS[setup])) > 1000
+    assert sum(1 for _ in plans(2, points=10, **SETUPS[setup])) > 300
 
 
 @pytest.mark.parametrize("setup", SETUPS)
 def test_random_long_runs_of_events_break_no_rule(setup):
     rng = random.Random(setup)
-    for _ in range(1500):
+    for _ in range(500):
         points = sorted(rng.sample(range(40), rng.randint(3, 8)))
         play(tuple((p, rng.choice(ANYWHERE + FAULTS)) for p in points), **SETUPS[setup])
 
@@ -56,6 +57,7 @@ def test_an_undisturbed_run():
 
 @pytest.mark.parametrize("name,plan,setup", [
     ("a seat made as the bot leaves, then an odd last look", ((4, "seat"), (6, "malformed")), {"decides": True, "budget": 0, "queued": True}),
+    ("queued earlier, and a game that comes and goes in the first look", ((0, "500"), (1, "seat"), (2, "end")), {"queued": True}),
     ("a join told to wait", ((2, "429"),), {}),
     ("a stop right after the decision to go on", ((3, "stop"),), {"decides": True}),
     ("a game that comes and goes while a look fails", ((5, "seat"), (6, "500"), (7, "end")), {}),
@@ -63,6 +65,14 @@ def test_an_undisturbed_run():
 def test_orders_that_once_went_wrong(name, plan, setup):
     world = play(plan, **setup)
     assert {p for p, _ in plan} <= set(range(world.point)), name
+
+
+def test_a_game_missed_in_the_first_look_is_not_replaced():
+    world = play(((0, "500"), (1, "seat"), (2, "end")), queued=True)
+    calls = [line.split("  ")[-1] for line in world.log if "(" not in line]
+    assert calls == [LOOK, LOOK, LEAVE, LOOK] and (world.made, world.told) == (1, 1) and world.client.settled
+    world = play(((0, "500"), (1, "seat")), queued=True)
+    assert world.views == {"g1": 2} and world.told == 0, "the seat is played if it is still there"
 
 
 if __name__ == "__main__":

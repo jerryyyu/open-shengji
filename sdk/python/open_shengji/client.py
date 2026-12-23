@@ -39,6 +39,17 @@ NOTICE_WAIT_S = 5.0
 log = logging.getLogger("open_shengji")
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """The API never redirects, and following one would send the key along,
+    to any address. A redirect is reported as an HTTP error instead."""
+
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
+_open_url = urllib.request.build_opener(_NoRedirect).open
+
+
 def queue_status_of(profile: Mapping[str, Any]) -> dict[str, Any]:
     """The queue flags, place in line (or None) and cooldown expiry from a ``/bots/me`` body; ``KeyError``
     or ``ValueError`` when they are missing or malformed."""
@@ -112,7 +123,7 @@ class Client:
 
     def __init__(self, key: str | None = None, *, base_url: str = DEFAULT_BASE_URL, retry: Retry | None = None,
                  timeout_s: float = 10.0, sleep: Callable[[float], None] = time.sleep,
-                 opener: Callable[..., Any] = urllib.request.urlopen) -> None:
+                 opener: Callable[..., Any] = _open_url) -> None:
         self.key = key
         self.base_url = base_url.rstrip("/")
         self.retry = retry or Retry()

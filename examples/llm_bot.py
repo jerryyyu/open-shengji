@@ -26,6 +26,7 @@ returns a ``Reply``, and pass it to ``LLMBot``.
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import logging
 import os
@@ -33,6 +34,8 @@ import queue
 import re
 import shutil
 import signal
+import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -55,7 +58,7 @@ from greedy_bot import GreedyBot, ordering_of  # noqa: E402
 
 from open_shengji import Action, Client, LadderError, View, fallback, play_game, run  # noqa: E402
 from open_shengji import cli as sdk_cli  # noqa: E402
-from open_shengji.progress import Progress  # noqa: E402
+from open_shengji.progress import Progress, site_url  # noqa: E402
 from shengji_engine.legal import IllegalPlay, check_in_hand, validate_follow, validate_lead  # noqa: E402
 
 log = logging.getLogger("llm_bot")
@@ -65,10 +68,11 @@ MARGIN_S = 1.5           # this bot answers this long before the SDK would cut i
 MIN_CALL_S = 5.0         # with less time than this left, a call is not worth starting
 TRIES = 3                # calls for one decision: the first, then corrections or retries
 MAX_OUTPUT_TOKENS = 4000
+API_OVERHEAD = 300       # room for the few tokens an API adds around the text
 NOTES_CHARS = 1000
 DEAL_CALL_S = 20.0       # a call during the deal runs in the background for at most this long
 DEAL_WAIT_S = 0.25       # how long one look at the deal waits for it (the SDK allows 1.5 s)
-DEAL_ASKS = 4            # calls during one deal, at most
+DEAL_ASKS = 4            # calls while the cards are being dealt, at most (the final window comes on top)
 DEAL_NEWS = 8            # ask again about the same call once the hand has grown by this many cards
 REST_AFTER, REST_S = 3, 60.0   # after this many failed decisions in a row, leave the model alone this long
 ROUNDS_PER_GAME = (12, 45)   # early ladder games took 12 to 29 rounds; greedy against greedy offline takes 43 on average
@@ -81,7 +85,7 @@ You are playing Sheng Ji (also called Tractor), a card game for two partnerships
 
 Cards. Two 54-card decks. A card code is a suit (S, H, D, C) and a rank (2 to 10, J, Q, K, A); BJ is the big joker and LJ the little joker. A code can appear twice. Seats 0 and 2 are partners against seats 1 and 3; play passes 0, 1, 2, 3, 0. A 5 is worth 5 points, a 10 or a K 10 points, 200 in all.
 
-The deal and calling trump. Each seat is dealt 25 cards, one at a time, and 8 more form the kitty. The trump rank of the round is the level of the banker's partnership. During the deal, and once more in turn after it, a seat may call trump by showing cards it holds: one card of the trump rank (strength 1) or two identical ones (strength 2) make that suit trump; two LJ (strength 3) or two BJ (strength 4) make the round no-trump. A call must be stronger than the one standing, and the last call stands. The cards shown stay in the caller's hand. If nobody calls, the first card of the kitty that is not a joker sets the trump suit. In the first round of a game there is no banker yet: the seat whose call stands becomes banker, or seat 0 if nobody calls. In later rounds the banker is known before the deal, and calling does not change it.
+The deal and calling trump. Each seat is dealt 25 cards, one at a time, and 8 more form the kitty. The trump rank of the round is the level of the banker's partnership. A seat may call trump at any time in the deal, by showing cards it holds: one card of the trump rank (strength 1) or two identical ones (strength 2) make that suit trump; two LJ (strength 3) or two BJ (strength 4) make the round no-trump. A call must be stronger than the one standing, and the last call stands. After the deal the seats are asked in turn, from seat 0, to call or pass, until all four have passed in a row; so a seat that passed is asked again if another seat calls. The cards shown stay in the caller's hand. If nobody calls, the first card of the kitty that is not a joker sets the trump suit. In the first round of a game there is no banker yet: the seat whose call stands becomes banker, or seat 0 if nobody calls. In later rounds the banker is known before the deal, and calling does not change it.
 
 The kitty. The banker takes the 8 kitty cards, then buries any 8 cards face down, and leads the first trick. The winner of a trick leads the next. The banker's partnership defends and the other partnership attacks.
 
@@ -123,7 +127,12 @@ class Reply:
 
 class Model(Protocol):
     """Send text, get text back. ``rules`` is the same every time, so a
-    provider can cache it; ``table`` is the situation and the question."""
+    provider can cache it; ``table`` is the situation and the question.
+
+    Two optional attributes help the token budget. ``overhead`` is the most
+    tokens the provider adds to the text. ``capped`` is True only if the
+    provider itself stops an answer at ``MAX_OUTPUT_TOKENS``; without it the
+    budget is a target that one long answer can pass."""
 
     def ask(self, rules: str, table: str, timeout_s: float) -> Reply: ...
 
@@ -148,25 +157,61 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def _clean_key(name: str, key: str) -> str:
+    if not re.fullmatch(r"[\x21-\x7e]+", key):
+        raise SystemExit(f"{name} holds spaces or odd characters. Copy it again.")
+    return key
+
+
 def _key(name: str, *, required: bool) -> str | None:
     key = os.environ.get(name, "").strip()
     if not key:
         if required:
             raise SystemExit(f"Set {name} in the environment first.")
         return None
-    if not re.fullmatch(r"[\x21-\x7e]+", key):
-        raise SystemExit(f"{name} holds spaces or odd characters. Copy it again.")
-    return key
+    return _clean_key(name, key)
+
+
+def _safe_url(name: str, url: str, *, secret: bool) -> str:
+    """``url``, if a secret may be sent there: https, or this machine."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        good = parts.scheme in ("http", "https") and bool(parts.hostname) and parts.username is None
+    except ValueError:
+        good = False
+    if not good:
+        raise SystemExit(f"{name} must be an http:// or https:// address without a user name.")
+    if secret and parts.scheme == "http" and parts.hostname not in ("localhost", "127.0.0.1", "::1"):
+        raise SystemExit(f"{name} is not https, so a key would travel in the open. Use https.")
+    return url.rstrip("/")
 
 
 def _base_url(name: str, default: str, key: str | None) -> str:
-    url = (os.environ.get(name) or default).rstrip("/")
-    parts = urllib.parse.urlsplit(url)
-    if parts.scheme not in ("http", "https") or not parts.hostname or parts.username is not None:
-        raise SystemExit(f"{name} must be an http:// or https:// address without a user name.")
-    if key and parts.scheme == "http" and parts.hostname not in ("localhost", "127.0.0.1", "::1"):
-        raise SystemExit(f"{name} is not https, so the key would travel in the open. Use https, or unset the key.")
-    return url
+    return _safe_url(name, os.environ.get(name) or default, secret=bool(key))
+
+
+class Scrubber(logging.Formatter):
+    """Takes known keys out of every line printed or logged. The rest of this
+    file never puts one there; this is for text that comes from a server."""
+
+    def __init__(self, *secrets: str | None) -> None:
+        super().__init__("%(asctime)s %(levelname)s %(message)s")
+        self.secrets = [s for s in secrets if s and len(s) >= 6]
+
+    def clean(self, text: str) -> str:
+        for secret in self.secrets:
+            text = text.replace(secret, "[key]")
+        return text
+
+    def format(self, record: logging.LogRecord) -> str:
+        return self.clean(super().format(record))
+
+
+# The error labels the providers document. Any other label is not repeated,
+# since a server could put anything there.
+ERROR_LABELS = frozenset("""invalid_request_error authentication_error billing_error permission_error not_found_error
+    request_too_large rate_limit_error timeout_error api_error overloaded_error invalid_api_key insufficient_quota
+    rate_limit_exceeded model_not_found context_length_exceeded unsupported_parameter unsupported_value server_error""".split())
 
 
 def post_json(url: str, headers: dict[str, str], body: dict[str, Any], timeout_s: float) -> dict[str, Any]:
@@ -181,21 +226,24 @@ def post_json(url: str, headers: dict[str, str], body: dict[str, Any], timeout_s
         kind = ""
         try:
             error = json.loads(err.read(100_000))["error"]
-            kind = next((str(v) for v in (error.get("code"), error.get("type")) if re.fullmatch(r"[a-z_]{3,40}", str(v))), "")
-        except (ValueError, KeyError, TypeError, AttributeError, OSError):
+            kind = next((v for v in (error.get("code"), error.get("type")) if isinstance(v, str) and v in ERROR_LABELS), "")
+        except (ValueError, KeyError, TypeError, AttributeError, OSError, RecursionError):
             pass
         try:
             wait = max(0.0, float(err.headers.get("Retry-After") or 1))
         except ValueError:
             wait = 1.0
         permanent = err.code in (301, 302, 303, 307, 308, 400, 401, 402, 403, 404) or kind == "insufficient_quota"
-        raise ModelError(f"HTTP {err.code} {kind}".strip(), permanent=permanent, free=True, retry_after=wait) from None
+        # A gateway's 5xx can follow work that was billed. 529 is Anthropic's "overloaded", sent before any.
+        free = err.code < 500 and err.code != 408 or err.code == 529
+        raise ModelError(f"HTTP {err.code} {kind}".strip(), permanent=permanent, free=free, retry_after=wait) from None
     except TimeoutError:
         raise ModelError("no answer in time") from None
     except urllib.error.URLError as err:
         if isinstance(err.reason, TimeoutError):
             raise ModelError("no answer in time") from None
-        raise ModelError(f"cannot connect ({type(err.reason).__name__})", free=True) from None
+        never_sent = isinstance(err.reason, (ConnectionRefusedError, socket.gaierror, ssl.SSLCertVerificationError))
+        raise ModelError(f"cannot connect ({type(err.reason).__name__})", free=never_sent) from None
     except (OSError, ValueError) as err:
         raise ModelError(f"broken answer ({type(err).__name__})") from None
     if not isinstance(answer, dict):
@@ -203,19 +251,30 @@ def post_json(url: str, headers: dict[str, str], body: dict[str, Any], timeout_s
     return answer
 
 
-def _total(usage: Any, *names: str) -> int | None:
-    """The sum of these counts, or None when the provider gave none."""
-    found = [usage[n] for n in names if isinstance(usage, dict) and type(usage.get(n)) is int]
-    return sum(found) if found else None
+def _count(value: Any) -> int | None:
+    return value if type(value) is int and value >= 0 else None
+
+
+def _total(usage: Any, name: str, *extra: str) -> int | None:
+    """``usage[name]`` plus any ``extra`` counts it has, or None if one of
+    them is not a proper count. An absent or null extra is zero."""
+    if not isinstance(usage, dict):
+        return None
+    counts = [_count(usage.get(name)), *(_count(usage[n]) for n in extra if usage.get(n) is not None)]
+    return None if None in counts else sum(c for c in counts if c is not None)
 
 
 class AnthropicModel:
     """Anthropic's Messages API."""
 
+    HOME = "https://api.anthropic.com"
+    overhead = API_OVERHEAD
+
     def __init__(self, name: str, effort: str | None) -> None:
         self.name, self.effort = name, effort
         self._secret = _key("ANTHROPIC_API_KEY", required=True)
-        self.url = _base_url("ANTHROPIC_BASE_URL", "https://api.anthropic.com", self._secret) + "/v1/messages"
+        base = _base_url("ANTHROPIC_BASE_URL", self.HOME, self._secret)
+        self.url, self.capped = base + "/v1/messages", base == self.HOME
 
     def ask(self, rules: str, table: str, timeout_s: float) -> Reply:
         body: dict[str, Any] = {
@@ -237,6 +296,7 @@ class OpenAIModel:
     language (Ollama, vLLM, LM Studio and others) at ``OPENAI_BASE_URL``."""
 
     HOME = "https://api.openai.com/v1"
+    overhead = API_OVERHEAD
 
     @classmethod
     def is_openai(cls) -> bool:
@@ -244,7 +304,7 @@ class OpenAIModel:
 
     def __init__(self, name: str, effort: str | None) -> None:
         self.name, self.effort = name, effort
-        self.own = self.is_openai()
+        self.own = self.capped = self.is_openai()
         self._secret = _key("OPENAI_API_KEY", required=self.own)
         self.url = _base_url("OPENAI_BASE_URL", self.HOME, self._secret) + "/chat/completions"
 
@@ -277,6 +337,8 @@ class _CommandModel:
     """A command-line tool, run once per question in an empty folder."""
 
     program = ""
+    overhead = 0            # the most tokens the tool is expected to add of its own
+    capped = False          # neither tool takes a limit on the length of an answer
     prompt = "{table}"      # what goes to the command's standard input
 
     def __init__(self, name: str, effort: str | None) -> None:
@@ -285,6 +347,9 @@ class _CommandModel:
         if found is None:
             raise SystemExit(f"The {self.program} command is not installed, or not on your PATH.")
         self.path = found
+        notes = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "AGENTS.md"
+        if self.program == "codex" and notes.is_file():
+            self.overhead += notes.stat().st_size
 
     def command(self, folder: str, rules: str) -> list[str]:
         raise NotImplementedError
@@ -323,6 +388,7 @@ class ClaudeCommand(_CommandModel):
     """``claude -p`` with no tools, project files, settings or memory."""
 
     program = "claude"
+    overhead = 2000
 
     def command(self, folder: str, rules: str) -> list[str]:
         return [self.path, "-p", "--model", self.name, *(["--effort", self.effort] if self.effort else []),
@@ -332,7 +398,7 @@ class ClaudeCommand(_CommandModel):
     def read(self, out: str) -> Reply:
         try:
             result = json.loads(out)
-            text, by_model = result["result"], result.get("modelUsage") or {}
+            text, by_model = result["result"], dict(result.get("modelUsage") or {})
         except (ValueError, KeyError, TypeError, AttributeError):
             raise ModelError("claude gave no result") from None
         if result.get("is_error") or not isinstance(text, str):
@@ -340,7 +406,9 @@ class ClaudeCommand(_CommandModel):
         rows = [r for r in by_model.values() if isinstance(r, dict)]
         reads = [_total(r, "inputTokens", "cacheReadInputTokens", "cacheCreationInputTokens") for r in rows]
         writes = [_total(r, "outputTokens") for r in rows]
-        return Reply(text, sum(n or 0 for n in reads) or None, sum(n or 0 for n in writes) or None, "+".join(sorted(by_model)) or None)
+        known = bool(rows) and len(rows) == len(by_model) and None not in reads + writes
+        return Reply(text, sum(n or 0 for n in reads) if known else None, sum(n or 0 for n in writes) if known else None,
+                     "+".join(sorted(map(str, by_model))) or None)
 
 
 class CodexCommand(_CommandModel):
@@ -350,6 +418,7 @@ class CodexCommand(_CommandModel):
     when this was written) and your ``~/.codex/AGENTS.md`` if you have one."""
 
     program = "codex"
+    overhead = 15_000
     prompt = "{rules}\n{table}"   # codex sends its instructions file twice, so the rules are not in it
     OFF = ("shell_tool", "unified_exec", "apps", "plugins", "hooks", "multi_agent", "browser_use", "computer_use",
            "image_generation", "memories")
@@ -404,16 +473,18 @@ def make_model(spec: str, effort: str | None = None) -> Model:
 class Meter:
     """Counts tokens, seconds and fallbacks, and holds the token budget.
 
-    A call first sets aside its longest possible size, and does not start if
-    that would pass the limit. A call that ends without a count is charged a
-    guess: the whole amount set aside if it may have been billed."""
+    A call first sets aside its longest expected size, and does not start if
+    that would pass the limit. A call that ends without a proper count is
+    charged all of it, unless the provider refused the request outright. A
+    call that turns out larger raises what later calls set aside."""
 
     def __init__(self, limit: int) -> None:
         self.limit = limit
         self.tokens = self.held = self.guessed = self.calls = self.failed = self.refused = self.decisions = 0
+        self.largest = 0             # the largest call so far
+        self.other_model = 0         # answers that named another model than the one asked for
         self.seconds = 0.0
         self.fallbacks: Counter[str] = Counter()
-        self.models: set[str] = set()
         self._lock = threading.Lock()
 
     @property
@@ -421,54 +492,63 @@ class Meter:
         with self._lock:
             return self.limit - self.tokens - self.held
 
-    def start(self, size: int) -> bool:
+    def start(self, size: int) -> int | None:
+        """The tokens set aside for a call, or None if there is no room."""
         with self._lock:
+            size = max(size, self.largest)
             if self.tokens + self.held + size > self.limit:
-                return False
+                return None
             self.held += size
             self.calls += 1
-            return True
+            return size
 
-    def finish(self, size: int, used: int, *, guess: bool, model: str | None = None) -> None:
+    def finish(self, held: int, used: int, *, guess: bool = False, other_model: bool = False) -> None:
         with self._lock:
-            self.held -= size
+            self.held -= held
             self.tokens += used
             self.guessed += used if guess else 0
-            if model:
-                self.models.add(str(model)[:80])
+            self.largest = max(self.largest, used)
+            self.other_model += other_model
 
     def line(self) -> str:
         used = self.tokens + self.held
-        guessed = f" ({self.guessed + self.held:,} of them guessed)" if self.guessed + self.held else ""
+        guessed = f" ({self.guessed + self.held:,} of them estimated)" if self.guessed + self.held else ""
         why = ", ".join(f"{n} {reason}" for reason, n in self.fallbacks.most_common())
         return (f"{self.calls} calls, {used:,} of {self.limit:,} tokens{guessed}, {self.seconds:.0f} s waiting for the model, "
                 f"{self.refused} refused answers, {self.failed} failed calls, {sum(self.fallbacks.values())} fallback moves "
-                f"in {self.decisions} decisions" + (f" ({why})" if why else "") + (f", answered by {', '.join(sorted(self.models))}" if self.models else ""))
+                f"in {self.decisions} decisions" + (f" ({why})" if why else "")
+                + (f", {self.other_model} answers from another model than the one asked for" if self.other_model else ""))
 
 
 class Call:
     """One call to the model on its own thread, so a hung one can be left behind."""
 
     def __init__(self, model: Model, meter: Meter, table: str, timeout_s: float) -> None:
-        size = (len(RULES) + len(table)) // 2 + MAX_OUTPUT_TOKENS   # two characters a token is on the high side
-        if not meter.start(size):
+        # a token is at least one byte of text, so the byte count is the most the text can come to
+        text_size = len((RULES + table).encode()) + getattr(model, "overhead", API_OVERHEAD)
+        held = meter.start(text_size + MAX_OUTPUT_TOKENS)
+        if held is None:
             raise OutOfTokens
         self._box: queue.SimpleQueue[Reply | ModelError] = queue.SimpleQueue()
 
         def work() -> None:
             answer: Reply | ModelError
-            used, guess, name = size, True, None
+            used, guess, other = held, True, False
             try:
                 answer = model.ask(RULES, table, timeout_s)
-                counted = answer.tokens_in is not None and answer.tokens_out is not None
-                used = (answer.tokens_in or 0) + (answer.tokens_out or 0) if counted else (len(RULES) + len(table) + len(answer.text)) // 2
-                guess, name = not counted, answer.model
+                read, wrote = _count(answer.tokens_in), _count(answer.tokens_out)
+                if read and wrote is not None and (wrote or not answer.text):
+                    used, guess = read + wrote, False
+                else:
+                    used = max(held, text_size + len(answer.text.encode("utf-8", "replace")))
+                asked = getattr(model, "name", None)
+                other = isinstance(asked, str) and isinstance(answer.model, str) and asked.lower() not in answer.model.lower()
             except ModelError as err:
                 answer = err
-                used = 0 if err.free else size
+                used = 0 if err.free else held
             except Exception as err:  # noqa: BLE001 - its text could hold anything, so only the type is kept
                 answer = ModelError(f"the adapter raised {type(err).__name__}")
-            meter.finish(size, used, guess=guess and used > 0, model=name)
+            meter.finish(held, used, guess=guess, other_model=other)
             self._box.put(answer)
 
         threading.Thread(target=work, daemon=True, name="model-call").start()
@@ -763,36 +843,109 @@ def practice(bot: LLMBot, say: Callable[[str], Any], seed: int = 1) -> None:
         say("No estimate: some moves in this round were not the model's.")
 
 
+LADDER_CODES = frozenset("""bad_action bad_request unauthorized not_seated owner_required not_found forfeit_cooldown
+    not_your_turn stale_rev game_over body_too_large illegal_action rate_limited ladder_disabled ladder_paused""".split())
+
+
+class LadderClient(Client):
+    """The SDK's client, with three things this bot needs: it remembers every
+    game it was seated in, a stop always wins over joining the queue, and it
+    repeats none of a server's own words, which could hold the ladder key."""
+
+    def __init__(self, key: str, *, base_url: str, **options: Any) -> None:
+        super().__init__(key, base_url=base_url, **options)
+        self.games: set[str] = set()
+        self.closing = False
+        self._admission = threading.Lock()
+
+    def active_games(self) -> list[dict[str, Any]]:
+        listed = super().active_games()
+        # one listed as over ended before this run, or was counted while it was live
+        self.games |= {g["id"] for g in listed if g["status"] not in ("finished", "failed")}
+        return listed
+
+    def finished_games(self) -> set[str]:
+        """The ids on the bot's public page."""
+        try:
+            return {g["id"] for g in self.bot(self.me()["bot"]["id"])["games"]}
+        except (KeyError, TypeError):
+            raise LadderError(0, "network_error", "broken answer") from None
+
+    # Joining and leaving take turns, so a leave is sent after any join under
+    # way, and no join is sent once ``closing`` is set.
+    def join_queue(self) -> dict[str, Any]:
+        with self._admission:
+            if self.closing:
+                raise Closing
+            return super().join_queue()
+
+    def rejoin_queue(self) -> bool:
+        with self._admission:
+            return not self.closing and super().rejoin_queue()
+
+    def leave_queue(self) -> dict[str, Any]:
+        with self._admission:
+            return super().leave_queue()
+
+    def _once(self, *args: Any) -> Any:
+        try:
+            return super()._once(*args)
+        except LadderError as err:
+            code = err.code if err.code in LADDER_CODES else "http_error"
+            numbers = {k: err.body[k] for k in ("attempts_left", "retry_after") if type(err.body.get(k)) in (int, float)}
+            raise LadderError(err.status, code, code.replace("_", " "), numbers, err.retry_after) from None
+        except TimeoutError:
+            raise TimeoutError("no answer in time") from None
+        except (OSError, http.client.HTTPException, ValueError, RecursionError) as err:
+            raise ConnectionError(f"no proper answer ({type(err).__name__})") from None
+
+
+class Closing(Exception):
+    """The bot was told to stop, so it does not join the queue."""
+
+
 class LadderRun:
     """Plays ladder games one at a time, and decides between games whether to
     play another. A game that has started is always finished: once the tokens
     are gone, or the model is, fallback moves play it out."""
 
-    def __init__(self, bot: LLMBot, client: Client, *, games: int, game_tokens: int, say: Callable[[str], Any]) -> None:
+    def __init__(self, bot: LLMBot, client: LadderClient, *, games: int, game_tokens: int, say: Callable[[str], Any]) -> None:
         self.bot, self.client, self.games, self.game_tokens, self.say = bot, client, games, game_tokens, say
         self.progress = Progress(client.base_url, say)
-        self.played = 0
-        self.stopping = False
-        self.before = (0, 0, 0)   # tokens, decisions and fallback moves when the current game began
+        self.ended: set[str] = set()
+        self.before = (0, 0, 0)   # tokens, decisions and fallback moves when the last game ended
         self.shaky = False        # too much of the last game was not the model's
-        self.seen_game: str | None = None
+
+    @property
+    def played(self) -> int:
+        """Games this run was seated in, whether or not it saw them end."""
+        return len(self.client.games)
 
     def stop(self, *_signal: Any) -> None:
         """Ctrl-C once: play the current game out, or leave the queue if there is none. Twice: quit now."""
-        if self.stopping:
+        if self.client.closing:
             raise KeyboardInterrupt
-        self.stopping = True
-        self.say("Stopping: a game under way is played to its end first. Ctrl-C again quits at once, which loses the seat.")
-        threading.Thread(target=self._leave, daemon=True).start()
+        self.client.closing = True
+        # on a thread, since a signal can arrive while this one holds the queue's lock
+        threading.Thread(target=self._stop, daemon=True).start()
 
-    def _leave(self) -> None:
+    def _stop(self) -> None:
+        self.say("Stopping: a game under way is played to its end first. Ctrl-C again quits at once, which loses the seat.")
+        for _ in range(20):
+            if self._leave():
+                return
+            time.sleep(5.0)
+
+    def _leave(self) -> bool:
         try:
             self.client.leave_queue()
+            return True
         except LadderError as err:
             log.warning("could not leave the queue: %s", err.code)
+            return False
 
     def why_stop(self) -> str | None:
-        if self.stopping:
+        if self.client.closing:
             return "you asked to stop"
         if self.played >= self.games:
             return f"{self.played} of {self.games} games played"
@@ -806,49 +959,61 @@ class LadderRun:
             return f"{self.bot.meter.left:,} tokens left, and a game needs about {self.game_tokens:,}"
         return None
 
-    def _now(self) -> tuple[int, int, int]:
-        meter = self.bot.meter
-        return meter.tokens, meter.decisions, sum(meter.fallbacks.values())
-
     def _view(self, view: View) -> None:
-        if view["game_id"] != self.seen_game:
-            self.seen_game, self.before = view["game_id"], self._now()
         try:
             self.progress.view(view)
         except Exception:  # noqa: BLE001 - a progress line must not cost the seat
             log.debug("progress line failed", exc_info=True)
 
     def _ended(self, view: View) -> None:
-        self.played += 1
-        used, decisions, fallbacks = (now - then for now, then in zip(self._now(), self.before))
+        self.ended.add(view["game_id"])
+        meter = self.bot.meter
+        now = (meter.tokens, meter.decisions, sum(meter.fallbacks.values()))
+        used, decisions, fallbacks = (a - b for a, b in zip(now, self.before))
+        self.before = now
         self.shaky = fallbacks > MAX_FALLBACK_SHARE * decisions
-        if not self.bot.meter.fallbacks["out of tokens"]:
+        if not meter.fallbacks["out of tokens"]:
             self.game_tokens = max(self.game_tokens, used)
         try:
             self.progress.game_over(view)
         except Exception:  # noqa: BLE001
             log.debug("progress line failed", exc_info=True)
-        self.say(f"Model: {self.bot.meter.line()}. This game: {used:,} tokens.")
+        self.say(f"Model: {meter.line()}. This game: {used:,} tokens.")
 
     def play(self) -> None:
         troubles = 0
+        earlier: set[str] | None = None   # games finished before this run
+        unsure = False                    # the last wait for a table broke off, so a game may have come and gone
         try:
             while True:
                 try:
-                    live = [g for g in self.client.active_games() if g["status"] not in ("finished", "failed")]
+                    if earlier is None:
+                        earlier = self.client.finished_games()
+                    if unsure:
+                        self.client.leave_queue()   # from here on no new table can be made
+                    live = [g["id"] for g in self.client.active_games() if g["status"] not in ("finished", "failed")]
+                    if unsure and not live:
+                        self.client.games |= self.client.finished_games() - earlier
+                    for game_id in sorted(self.client.games - self.ended - set(live)):
+                        self._ended({"game_id": game_id, "status": "finished", "decision": None})   # it ended out of sight
                     if live:
                         # a seat from before a restart or a lost connection
                         self._leave()
-                        self._ended(play_game(self.client, live[0]["id"], self.bot, on_view=self._view))
+                        self._ended(play_game(self.client, live[0], self.bot, on_view=self._view))
                         continue
+                    unsure = False
                     why = self.why_stop()
                     if why is not None:
                         self.say(f"Done: {why}.")
                         return
                     # one game at a time, so the bot is out of the queue before each choice to go on
+                    unsure = True
                     run(self.client, self.bot, games=1, on_view=self._view, on_game_end=self._ended,
                         on_waiting=self.progress.waiting, on_position=self.progress.position)
+                    unsure = False
                     troubles = 0
+                except Closing:
+                    continue
                 except LadderError as err:
                     passing = err.code in ("network_error", "ladder_paused", "rate_limited") or err.status >= 500
                     troubles += 1
@@ -857,48 +1022,80 @@ class LadderRun:
                     log.warning("ladder trouble (%s); trying again", err.code)
                     time.sleep(max(5.0, err.retry_after or 0.0))
         finally:
-            self._leave()
+            if not self.client.leave_confirmed:
+                self._leave()
 
 
 def main(argv: list[str] | None = None, model: Model | None = None) -> int:
-    argv = sys.argv[1:] if argv is None else argv
-    if any(a == "--register" or a.startswith("--register=") for a in argv):
-        return sdk_cli.main(GreedyBot(), argv)   # registering plays nothing
-    parser = argparse.ArgumentParser(description="Play Sheng Ji with a language model.")
-    parser.add_argument("--model", required=model is None, metavar="KIND:NAME", help=f"KIND is one of {', '.join(KINDS)}")
+    parser = argparse.ArgumentParser(description="Play Sheng Ji with a language model.", allow_abbrev=False)
+    parser.add_argument("--model", metavar="KIND:NAME", help=f"KIND is one of {', '.join(KINDS)}")
     parser.add_argument("--effort", help="how hard the model thinks, in the provider's words (default medium; "
                                          "'default' sends nothing, as for a compatible server)")
-    parser.add_argument("--tokens", type=int, required=True, help="the most tokens this run may use, input and output together")
+    parser.add_argument("--tokens", type=int, help="the token budget for this run, input and output together")
     parser.add_argument("--games", type=int, help="ladder games to play")
     parser.add_argument("--game-tokens", type=int, default=GAME_TOKENS,
                         help=f"start a game only with this many tokens left (default {GAME_TOKENS:,})")
     parser.add_argument("--practice", action="store_true", help="play one offline round and print what it used")
     parser.add_argument("--url", help="ladder API base URL")
+    parser.add_argument("--register", metavar="NAME", help="register a new bot under NAME, and play nothing")
+    parser.add_argument("--description", default="", help="with --register: the bot's description")
+    parser.add_argument("--save-env", metavar="FILE", nargs="?", const=sdk_cli.ENV_FILE,
+                        help=f"with --register: save the ladder key to FILE (default {sdk_cli.ENV_FILE})")
     args = parser.parse_args(argv)
-    if args.tokens < 1 or args.game_tokens < 1 or (args.games is not None and args.games < 1):
-        parser.error("--tokens, --games and --game-tokens must be at least 1")
-    if not args.practice and args.games is None:
+    playing = args.model or args.tokens is not None or args.games is not None or args.practice
+    if args.register is not None:
+        if not args.register.strip():
+            parser.error("--register needs a name")
+        if playing:
+            parser.error("--register plays nothing, so it goes without --model, --tokens, --games and --practice")
+    elif args.save_env or args.description:
+        parser.error("--save-env and --description go with --register")
+    elif model is None and not args.model:
+        parser.error("choose a model with --model KIND:NAME")
+    elif args.tokens is None:
+        parser.error("set a budget with --tokens")
+    elif not args.practice and args.games is None:
         parser.error("say how many ladder games to play with --games, or use --practice")
-    logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(levelname)s %(message)s")
-
-    def say(line: str) -> None:
-        print(line, flush=True)
-
-    bot = LLMBot(model or make_model(args.model, args.effort), Meter(args.tokens))
-    if args.practice:
-        practice(bot, say)
-        return 0
+    elif args.tokens < 1 or args.game_tokens < 1 or (args.games is not None and args.games < 1):
+        parser.error("--tokens, --games and --game-tokens must be at least 1")
     try:
-        saved = sdk_cli.read_env_file(Path(sdk_cli.ENV_FILE))
+        saved = {} if args.practice else sdk_cli.read_env_file(Path(sdk_cli.ENV_FILE))
     except sdk_cli.Stop as err:
         print(err, file=sys.stderr)
         return 1
+    url = args.url or os.environ.get(sdk_cli.URL_ENV) or saved.get(sdk_cli.URL_ENV) or sdk_cli.DEFAULT_BASE_URL
+    if not args.practice:
+        url = _safe_url(f"--url or {sdk_cli.URL_ENV}", url, secret=True)   # registering brings a key back
+    if args.register is not None:
+        return sdk_cli.main(GreedyBot(), [f"--register={args.register.strip()}", f"--description={args.description}", f"--url={url}",
+                                          *([f"--save-env={args.save_env}"] if args.save_env else [])])
+
     key = os.environ.get(sdk_cli.KEY_ENV) or saved.get(sdk_cli.KEY_ENV)
+    scrubber = Scrubber(key, *(os.environ.get(n, "").strip() for n in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY")))
+    handler = logging.StreamHandler()
+    handler.setFormatter(scrubber)
+    logging.basicConfig(level=logging.WARNING, handlers=[handler])
+
+    def say(line: str) -> None:
+        print(scrubber.clean(line), flush=True)
+
+    model = model or make_model(args.model, args.effort)
+    if not getattr(model, "capped", False):
+        say("This model's answers have no enforced length limit, so --tokens is a target: one long answer can pass it.")
+    bot = LLMBot(model, Meter(args.tokens))
+    if args.practice:
+        practice(bot, say)
+        return 0
     if not key:
         print(f"Set {sdk_cli.KEY_ENV}, or register first with --register NAME --save-env.", file=sys.stderr)
         return 1
-    url = args.url or os.environ.get(sdk_cli.URL_ENV) or saved.get(sdk_cli.URL_ENV) or sdk_cli.DEFAULT_BASE_URL
-    ladder = LadderRun(bot, Client(key, base_url=url), games=args.games, game_tokens=args.game_tokens, say=say)
+    try:
+        site_url(url)
+    except ValueError as err:
+        print(f"Check --url or {sdk_cli.URL_ENV}: {err}.", file=sys.stderr)
+        return 1
+    client = LadderClient(_clean_key(sdk_cli.KEY_ENV, key), base_url=url)
+    ladder = LadderRun(bot, client, games=args.games, game_tokens=args.game_tokens, say=say)
     old = {s: signal.signal(s, ladder.stop) for s in (signal.SIGINT, signal.SIGTERM)}
     try:
         ladder.play()
@@ -907,11 +1104,14 @@ def main(argv: list[str] | None = None, model: Model | None = None) -> int:
         print("Quit. A game under way goes on without you; run the same command soon to take the seat back.", file=sys.stderr)
         return 130
     except LadderError as err:
-        print(f"The ladder refused: {err.code}: {err.message}", file=sys.stderr)
+        print(f"The ladder refused: {err.status} {err.code}.", file=sys.stderr)
+        return 1
+    except Exception as err:  # noqa: BLE001 - a traceback could repeat what a server sent
+        print(f"Unexpected error: {type(err).__name__}. A game under way goes on; run the same command to take the seat back.", file=sys.stderr)
         return 1
     finally:
-        for number, handler in old.items():
-            signal.signal(number, handler)
+        for number, old_handler in old.items():
+            signal.signal(number, old_handler)
 
 
 if __name__ == "__main__":

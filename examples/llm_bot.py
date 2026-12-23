@@ -55,7 +55,7 @@ if str(ROOT / "examples") not in sys.path:
 
 from greedy_bot import GreedyBot, ordering_of  # noqa: E402
 
-from open_shengji import Action, Client, LadderError, View, fallback, play_game, run  # noqa: E402
+from open_shengji import Action, Client, LadderError, View, fallback, run  # noqa: E402
 from open_shengji import cli as sdk_cli  # noqa: E402
 from open_shengji.progress import Progress, site_url  # noqa: E402
 from shengji_engine.legal import IllegalPlay, check_in_hand, validate_follow, validate_lead  # noqa: E402
@@ -827,85 +827,26 @@ def practice(bot: LLMBot, say: Callable[[str], Any], seed: int = 1) -> None:
         say("No estimate: some moves in this round were not the model's.")
 
 
-class LadderClient(Client):
-    """The SDK's client, with two things this bot needs: it remembers every
-    game it was seated in, and a stop always wins over joining the queue."""
-
-    def __init__(self, key: str, *, base_url: str, **options: Any) -> None:
-        super().__init__(key, base_url=base_url, **options)
-        self.games: set[str] = set()
-        self.closing = False
-        self._admission = threading.Lock()
-
-    def active_games(self) -> list[dict[str, Any]]:
-        listed = super().active_games()
-        # one listed as over ended before this run, or was counted while it was live
-        self.games |= {g["id"] for g in listed if g["status"] not in ("finished", "failed")}
-        return listed
-
-    # Joining and leaving take turns, so a leave is sent after any join under
-    # way, and no join is sent once ``closing`` is set.
-    def join_queue(self) -> dict[str, Any]:
-        with self._admission:
-            if self.closing:
-                raise Closing
-            return super().join_queue()
-
-    def rejoin_queue(self) -> bool:
-        with self._admission:
-            return not self.closing and super().rejoin_queue()
-
-    def leave_queue(self, *, quick: bool = False) -> dict[str, Any]:
-        with self._admission:
-            return super().leave_queue(quick=quick)
-
-
-class Closing(Exception):
-    """The bot was told to stop, so it does not join the queue."""
-
-
 class LadderRun:
-    """Plays ladder games one at a time, and decides between games whether to
-    play another. A game that has started is always finished: once the tokens
-    are gone, or the model is, fallback moves play it out."""
+    """What this bot adds to the SDK's ``run``, which finds seats, plays them
+    and leaves the queue: whether to play another game, and what each used."""
 
-    def __init__(self, bot: LLMBot, client: LadderClient, *, games: int, game_tokens: int, say: Callable[[str], Any]) -> None:
-        self.bot, self.client, self.games, self.game_tokens, self.say = bot, client, games, game_tokens, say
-        self.progress = Progress(client.base_url, say)
-        self.ended: set[str] = set()
+    def __init__(self, bot: LLMBot, *, games: int, game_tokens: int, say: Callable[[str], Any]) -> None:
+        self.bot, self.games, self.game_tokens, self.say = bot, games, game_tokens, say
+        self.played = 0
+        self.stopping = False
         self.before = (0, 0, 0)   # tokens, decisions and fallback moves when the last game ended
         self.shaky = False        # too much of the last game was not the model's
 
-    @property
-    def played(self) -> int:
-        """Games this run was seated in, whether or not it saw them end."""
-        return len(self.client.games)
-
     def stop(self, *_signal: Any) -> None:
         """Ctrl-C once: play the current game out, or leave the queue if there is none. Twice: quit now."""
-        if self.client.closing:
+        if self.stopping:
             raise KeyboardInterrupt
-        self.client.closing = True
-        # on a thread, since a signal can arrive while this one holds the queue's lock
-        threading.Thread(target=self._stop, daemon=True).start()
-
-    def _stop(self) -> None:
+        self.stopping = True
         self.say("Stopping: a game under way is played to its end first. Ctrl-C again quits at once, which loses the seat.")
-        for _ in range(20):
-            if self._leave():
-                return
-            time.sleep(5.0)
-
-    def _leave(self) -> bool:
-        try:
-            self.client.leave_queue(quick=True)   # it can hold a seat's clock up for 3 seconds at most
-            return True
-        except (LadderError, ValueError) as err:
-            log.warning("could not leave the queue (%s)", type(err).__name__ if isinstance(err, ValueError) else err.message)
-            return False
 
     def why_stop(self) -> str | None:
-        if self.client.closing:
+        if self.stopping:
             return "you asked to stop"
         if self.played >= self.games:
             return f"{self.played} of {self.games} games played"
@@ -919,14 +860,8 @@ class LadderRun:
             return f"{self.bot.meter.left:,} tokens left, and a game needs about {self.game_tokens:,}"
         return None
 
-    def _view(self, view: View) -> None:
-        try:
-            self.progress.view(view)
-        except Exception:  # noqa: BLE001 - a progress line must not cost the seat
-            log.debug("progress line failed", exc_info=True)
-
-    def _ended(self, view: View) -> None:
-        self.ended.add(view["game_id"])
+    def ended(self) -> None:
+        self.played += 1
         meter = self.bot.meter
         now = (meter.tokens, meter.decisions, sum(meter.fallbacks.values()))
         used, decisions, fallbacks = (a - b for a, b in zip(now, self.before))
@@ -934,60 +869,26 @@ class LadderRun:
         self.shaky = fallbacks > MAX_FALLBACK_SHARE * decisions
         if not meter.fallbacks["out of tokens"]:
             self.game_tokens = max(self.game_tokens, used)
-        try:
-            self.progress.game_over(view)
-        except Exception:  # noqa: BLE001
-            log.debug("progress line failed", exc_info=True)
         self.say(f"Model: {meter.line()}. This game: {used:,} tokens.")
 
-    def _live(self) -> list[str]:
-        return [g["id"] for g in self.client.active_games() if g["status"] not in ("finished", "failed")]
+    def play(self, client: Client) -> None:
+        progress = Progress(client.base_url, self.say)
 
-    def play(self) -> None:
-        """Every turn of this loop looks for a seat first and plays the one it
-        finds. No error ends the loop while the bot may be seated or queued,
-        until the ladder refuses the key or 20 tries in a row have failed."""
-        troubles = 0
-        known: set[str] | None = None   # the games seen before a wait for a table, until that wait is settled
-        while True:
-            try:
-                live = self._live()
-                if not live and self.client.maybe_queued:
-                    # out of the queue before anything else, and then look once more
-                    self.client.leave_queue(quick=True)
-                    live = self._live()
-                for game_id in sorted(self.client.games - self.ended - set(live)):
-                    self._ended({"game_id": game_id, "status": "finished", "decision": None})   # it ended out of sight
-                if live:
-                    # a seat from before a restart, a lost connection or a late leave
-                    self.client.maybe_queued = not self._leave()
-                    self._ended(play_game(self.client, live[0], self.bot, on_view=self._view))
-                    known, troubles = None, 0
-                    continue
-                if known == self.client.games:
-                    self.say("Done: the wait for a table broke off, and a game may have been missed. Run the command again to go on.")
-                    return
-                known = None
-                why = self.why_stop()
-                if why is not None:
-                    self.say(f"Done: {why}.")
-                    return
-                # one game at a time, so the bot is out of the queue before each choice to go on
-                known = set(self.client.games)
-                run(self.client, self.bot, games=1, on_view=self._view, on_game_end=self._ended,
-                    on_waiting=self.progress.waiting, on_position=self.progress.position)
-                known, troubles = None, 0
-            except Closing:
-                known = None
-            except Exception as err:  # noqa: BLE001 - whatever went wrong, a seat's clock may be running
-                ladder = err if isinstance(err, LadderError) else None
-                passing = ladder is not None and (ladder.code in ("network_error", "ladder_paused", "rate_limited") or ladder.status >= 500)
-                seated = self.client.maybe_queued or bool(self.client.games - self.ended)
-                troubles += 1
-                if ladder is not None and ladder.status == 401 or not (passing or seated) or troubles > 20:
-                    raise
-                log.warning("ladder trouble (%s); trying again", ladder.message if ladder else type(err).__name__)
-                time.sleep(max(5.0, ladder.retry_after or 0.0) if ladder else 5.0)
+        def quietly(show: Callable[..., Any]) -> Callable[..., None]:
+            def call(*args: Any) -> None:
+                try:
+                    show(*args)
+                except Exception:  # noqa: BLE001 - a progress line must not cost the seat
+                    log.debug("progress line failed", exc_info=True)
+            return call
+
+        def game_end(view: View) -> None:
+            quietly(progress.game_over)(view)
+            self.ended()
+
+        run(client, self.bot, again=lambda: self.why_stop() is None, on_view=quietly(progress.view), on_game_end=game_end,
+            on_waiting=quietly(progress.waiting), on_position=quietly(progress.position))
+        self.say(f"Done: {self.why_stop()}.")
 
 
 def main(argv: list[str] | None = None, model: Model | None = None) -> int:
@@ -1043,8 +944,8 @@ def main(argv: list[str] | None = None, model: Model | None = None) -> int:
     def say(line: str) -> None:
         try:
             print(cleaner.clean(line).replace("\n", "?"), flush=True)
-        except OSError:
-            pass   # a closed screen must not end the game
+        except (OSError, RuntimeError):
+            pass   # a closed screen, or a signal in the middle of a print, must not end the game
 
     model = model or make_model(args.model, args.effort)
     if not getattr(model, "capped", False):
@@ -1061,24 +962,21 @@ def main(argv: list[str] | None = None, model: Model | None = None) -> int:
     except ValueError as err:
         print(f"Check --url or {sdk_cli.URL_ENV}: {err}.", file=sys.stderr)
         return 1
-    client = LadderClient(_clean_key(sdk_cli.KEY_ENV, key), base_url=url)
-    ladder = LadderRun(bot, client, games=args.games, game_tokens=args.game_tokens, say=say)
+    client = Client(_clean_key(sdk_cli.KEY_ENV, key), base_url=url)
+    ladder = LadderRun(bot, games=args.games, game_tokens=args.game_tokens, say=say)
     old = {s: signal.signal(s, ladder.stop) for s in (signal.SIGINT, signal.SIGTERM)}
     try:
-        ladder.play()
+        ladder.play(client)
         return 0
     except KeyboardInterrupt:
-        print(f"Quit. {sdk_cli.SEAT_NOTE}", file=sys.stderr)
-        return 130
+        why, code = "Quit.", 130
     except LadderError as err:
-        print(f"The ladder refused, or cannot be reached: {err.message}. {sdk_cli.SEAT_NOTE}", file=sys.stderr)
-        return 1
-    except Exception as err:  # noqa: BLE001 - a traceback could repeat what a server sent
-        print(f"Unexpected error: {type(err).__name__}. {sdk_cli.SEAT_NOTE}", file=sys.stderr)
-        return 1
+        why, code = f"Stopped by a problem with the ladder: {err.message}.", 1
     finally:
         for number, old_handler in old.items():
             signal.signal(number, old_handler)
+    print(why if client.settled else f"{why} {sdk_cli.SEAT_NOTE}", file=sys.stderr)
+    return code
 
 
 if __name__ == "__main__":

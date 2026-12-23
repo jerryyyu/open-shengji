@@ -102,7 +102,8 @@ def test_a_late_bot_cannot_overlap_the_next_game(monkeypatch):
         if path == "/queue":
             return 200, {"queued": method == "POST"}, {}
         if path == "/games/active":
-            return 200, {"games": [{"id": next(games), "seat": 0, "status": "active"}]}, {}
+            game = next(games, None)
+            return 200, {"games": [{"id": game, "seat": 0, "status": "active"}] if game else []}, {}
         game = path.split("/")[2]
         if path.endswith("/view"):
             if params:
@@ -118,7 +119,7 @@ def test_a_late_bot_cannot_overlap_the_next_game(monkeypatch):
 
     client, _, _ = make_client(handler)
     try:
-        run(client, Bot(), games=3)
+        run(client, Bot(), games=3, poll_s=0.01)
     finally:
         release.set()
     assert calls == ["g_1", "g_3"]

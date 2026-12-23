@@ -148,15 +148,15 @@ def test_a_table_made_before_the_leave_is_confirmed_is_still_played(clock):  # n
     assert len(played) == 1 and len(ladder.posts) == 1 and clock.now() < 20
 
 
-def test_a_leave_the_server_never_answered_ends_once_the_bot_is_seen_out(clock):  # noqa: F811
-    ladder = Ladder(clock, dropped_at=[20], stop_at=500)
+def test_a_leave_the_server_never_answered_is_sent_again(clock):  # noqa: F811
+    ladder = Ladder(clock, stop_at=500)
     client, _ = client_for(clock, ladder)
 
     def lost_leave():
         client.left_queue = True
 
     run(client, FixedBot({}), on_waiting=lost_leave)
-    assert len(ladder.posts) == 1 and 20 <= clock.now() < 100
+    assert len(ladder.posts) == len(ladder.deletes) == 1 and client.settled and clock.now() < 20
 
 
 def test_the_wait_between_rejoins_stays_capped_after_a_thousand_tries(clock):  # noqa: F811

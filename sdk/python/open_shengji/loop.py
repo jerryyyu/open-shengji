@@ -54,8 +54,12 @@ ACTIVE_POLL_S = 2.5
 # and the longest wait between attempts to rejoin
 QUEUE_CHECK_S = 30.0
 REJOIN_MAX_S = 300.0
-# after the last wanted game: how often to try to leave the queue
-LEAVE_TRIES = 5
+# ``run`` tries again after a failed request, this many times in a row. With
+# the waits between them that is under two minutes: too short for a whole
+# game, even a forfeited one, to come and go unseen.
+TRIES = 6
+RETRY_MAX_S = 10.0
+LEAVE_TIMEOUT_S = 3.0
 # a rate-limited action stops waiting this long before its deadline
 SUBMIT_SLACK_S = 0.25
 OVER = ("finished", "failed")
@@ -299,93 +303,159 @@ class _QueueWatch:
         return problem
 
 
-def _try_to_leave(client: Client) -> LadderError | None:
-    """Leave the queue in one short attempt; the failure, if it failed."""
-    try:
-        client.leave_queue(quick=True)
-    except LadderError as exc:
-        problem = exc
-    except ValueError:
-        problem = LadderError(0, "http_error", "no proper answer")
-    else:
-        return None
-    log.warning("could not leave the queue (%s)", problem.message)
-    return problem
+class _Run:
+    """The one loop behind ``run``. Each turn looks for a seat first, and then
+    does exactly one thing:
+
+    - a seat: play it;
+    - no seat, and another game is wanted: join the queue, or wait in it;
+    - no seat, none wanted, still perhaps queued: leave the queue;
+    - no seat, none wanted, and the leave came before this look: the end.
+
+    That last line is the only way out that counts as settled. A failed
+    request leads back to the look. After ``TRIES`` failures in a row no game
+    is wanted any more, and after ``TRIES`` more the loop gives up and raises
+    with ``client.settled`` still False, so the caller can say so."""
+
+    def __init__(self, client: Client, thinker: Thinker, *, games: int | None, again: Callable[[], bool] | None, poll_s: float,
+                 on_game_end: Callable[[View], Any] | None, on_view: Callable[[View], None] | None,
+                 on_waiting: Callable[[], Any] | None, on_position: Callable[[int], Any] | None) -> None:
+        self.client, self.thinker, self.games, self.again, self.poll_s = client, thinker, games, again, poll_s
+        self.on_game_end, self.on_view, self.on_waiting, self.on_position = on_game_end, on_view, on_waiting, on_position
+        self.queue = _QueueWatch(client)
+        self.seen: set[str] = set()     # games this run was seated in
+        self.ended: set[str] = set()
+        self.joined = False
+        self.joining = False
+        self.waiting = False
+        self.told: int | None = None
+        self.next_look = 0.0
+        self.problem: Exception | None = None   # why no further game is wanted, if something went wrong
+
+    def wants_another(self) -> bool:
+        return (self.problem is None and not self.client.left_queue and (self.games is None or len(self.seen) < self.games)
+                and (self.again is None or self.again()))
+
+    def loop(self) -> None:
+        self.client.settled = False
+        failures = 0
+        while not self.client.settled:
+            try:
+                self.turn()
+                failures = 0
+            except Exception as exc:  # noqa: BLE001 - whatever failed, a seat's clock may be running
+                error = exc if isinstance(exc, LadderError) else LadderError(0, "http_error", f"no proper answer: {type(exc).__name__}")
+                joining, self.joining = self.joining, False
+                if error.status == 401:
+                    raise error from None
+                if error.code == "ladder_paused" and self.problem is None and not joining:
+                    log.warning("ladder paused; looking for games again in %.0f s", PAUSED_POLL_S)
+                    time.sleep(PAUSED_POLL_S)   # the clocks are stopped too
+                    continue
+                failures += 1
+                log.warning("%s; looking for a seat again", error.message)
+                if failures >= TRIES or joining and 400 <= error.status < 500 and error.status != 429:
+                    if self.problem is not None:
+                        break
+                    self.problem, failures = error, 0
+                time.sleep(min(RETRY_MAX_S, max(error.retry_after or 0.0, self.poll_s * 2 ** failures)))
+        if self.problem is not None:
+            raise self.problem from None
+
+    def turn(self) -> None:
+        time.sleep(max(0.0, self.next_look - time.monotonic()))
+        self.next_look = time.monotonic() + self.poll_s
+        left = self.client.leave_confirmed   # read first: a table made before the leave is then in the answer
+        active = self.client.active_games(attempts=1)
+        live = [g for g in active if g["status"] not in OVER and g["id"] not in self.ended]
+        for game_id in sorted(self.seen - self.ended - {g["id"] for g in live}):
+            self.finish({"game_id": game_id, "status": "finished", "decision": None})   # it ended out of sight
+        if live:
+            self.play(live[0])
+        elif self.wants_another():
+            self.wait_for_table()
+        elif left:
+            self.client.settled = True
+        else:
+            self.leave()
+
+    def play(self, game: dict[str, Any]) -> None:
+        self.waiting = False
+        self.seen.add(game["id"])
+        if not self.client.leave_confirmed and (self.again is not None or self.games is not None and len(self.seen) >= self.games):
+            try:
+                self.leave()
+            except (LadderError, ValueError):
+                log.warning("could not leave the queue; trying again after this game")
+        log.info("playing game %s in seat %s", game["id"], game["seat"])
+        self.finish(_play_game(self.client, game["id"], self.thinker, MARGIN_S, self.on_view))
+
+    def finish(self, view: View) -> None:
+        self.ended.add(view["game_id"])
+        self.queue.recheck()
+        self.told = None
+        if self.on_game_end is not None:
+            self.on_game_end(view)
+
+    def leave(self) -> None:
+        self.joined = False
+        self.client._leave(attempts=1, timeout_s=LEAVE_TIMEOUT_S)
+
+    def wait_for_table(self) -> None:
+        if not self.joined:
+            self.joining = True
+            self.joined = self.client.rejoin_queue()   # sends nothing if ``leave_queue`` was called just now
+            self.joining = False
+        queued = self.queue.queued()
+        if queued and not self.waiting and self.on_waiting is not None:
+            self.on_waiting()
+        self.waiting = queued
+        place = self.queue.position
+        if self.on_position is not None and queued and place is not None and place != self.told:
+            self.on_position(place)
+        self.told = place
+
+    def interrupted(self) -> None:
+        """After Ctrl-C: one try at leaving, and one look for a seat."""
+        try:
+            self.leave()
+            self.client.settled = all(g["status"] in OVER for g in self.client.active_games(attempts=1))
+        except Exception:  # noqa: BLE001 - the caller reports a run that is not settled
+            log.debug("could not leave after an interrupt", exc_info=True)
 
 
-def run(client: Client, bot: Bot, *, games: int | None = None, poll_s: float = ACTIVE_POLL_S,
+def run(client: Client, bot: Bot, *, games: int | None = None, again: Callable[[], bool] | None = None,
+        poll_s: float = ACTIVE_POLL_S,
         on_game_end: Callable[[View], Any] | None = None,
         on_view: Callable[[View], None] | None = None,
         on_waiting: Callable[[], Any] | None = None,
         on_position: Callable[[int], Any] | None = None) -> None:
-    """Join the queue and play ``games`` games (forever when None).
+    """Play ``games`` games (forever when None), one at a time.
 
-    The bot leaves the queue as its last wanted game starts, so it is not
-    seated again (a seat left empty would be autoplayed and struck). A leave
-    that fails never holds up that game. It is tried again afterwards, and a
-    seat made in the meantime is played too.
+    A game already under way for this bot comes first. The bot leaves the
+    queue as its last wanted game starts, so it is not seated again (a seat
+    left empty would be autoplayed and struck). ``again`` is for a bot that
+    decides as it goes: the bot then leaves the queue at the start of every
+    game, and joins it again only while ``again()`` is true.
+
+    ``run`` returns once the bot is out of the queue and a look after that
+    found no game. If it cannot get that far it raises, and
+    ``client.settled`` stays False: a seat may then be waiting for the bot.
+
     ``on_waiting`` is called each time the bot starts waiting for a table, and
     ``on_position`` with its place in line, from 1, whenever that changes.
     A bot the server dropped from the queue joins again. Calling
     ``client.leave_queue()`` instead ends ``run`` once no game is under way.
     """
-    client.join_queue()
-    queue = _QueueWatch(client)
-    waiting = False
-    told: int | None = None
-    # A timed-out call may still be running when the next game starts.
-    # Keep its worker and busy flag, but reset answered revisions per game.
+    # One worker for the whole run: a timed-out call may still be running when the next game starts.
     thinker = Thinker(bot)
-    played = 0
+    machine = _Run(client, thinker, games=games, again=again, poll_s=poll_s, on_game_end=on_game_end, on_view=on_view,
+                   on_waiting=on_waiting, on_position=on_position)
+    client.left_queue = False
     try:
-        misses = 0
-        # after the last wanted game, stay until the bot is out of the queue, and look for a seat once more then
-        while games is None or played < games or not client.leave_confirmed:
-            if games is not None and played >= games:
-                problem = _try_to_leave(client)
-                misses = misses + 1 if problem is not None else 0
-            left = client.leave_confirmed  # read first: a table made before the leave is then in the answer
-            try:
-                active = client.active_games()
-            except LadderError as exc:
-                # The bot may already hold a seat it has not discovered yet;
-                # leaving the queue now would abandon that seat to strikes.
-                if exc.code != "ladder_paused":
-                    raise
-                log.warning("ladder paused (%s); looking for games again in %.0f s", exc.message, PAUSED_POLL_S)
-                time.sleep(PAUSED_POLL_S)
-                continue
-            live = [g for g in active if g["status"] not in OVER]
-            if not live:
-                if left:
-                    return
-                if misses:
-                    if misses >= LEAVE_TRIES:
-                        assert problem is not None
-                        raise problem
-                    time.sleep(poll_s)
-                    continue
-                queued = queue.queued()
-                if queued and not waiting and on_waiting is not None:
-                    on_waiting()
-                waiting = queued
-                if on_position is not None and queued and queue.position not in (None, told):
-                    on_position(queue.position)
-                told = queue.position
-                time.sleep(poll_s)
-                continue
-            waiting = False
-            for game in live:
-                played += 1
-                if games is not None and played >= games and not client.leave_confirmed:
-                    _try_to_leave(client)
-                log.info("playing game %s in seat %d", game["id"], game["seat"])
-                final = _play_game(client, game["id"], thinker, MARGIN_S, on_view)
-                if on_game_end is not None:
-                    on_game_end(final)
-                queue.recheck()
-                told = None
+        machine.loop()
+    except KeyboardInterrupt:
+        machine.interrupted()
+        raise
     finally:
         thinker.close()
-        if games is None or played < games:
-            client.leave_queue()

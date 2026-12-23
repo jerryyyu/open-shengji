@@ -1,6 +1,6 @@
 """Two promises of the SDK's command line and the language-model example, tried at every request they make:
 
-- a seat the ladder gave the bot is played, or the bot says that one may be under way;
+- when it stops without a warning, the bot is out of the queue on the server and every seat it got was played;
 - a refusal from a server reaches the screen and the log only in our own words, and shown data (names, ids) holds
   neither the key nor control characters.
 """
@@ -26,7 +26,7 @@ from open_shengji import Client, cli, status  # noqa: E402
 
 KEY = "osj_fake_ladder_secret"
 SAID = "WORDS-FROM-THE-SERVER"
-NOTES = ("take the seat back", "may have been missed")
+NOTE = "Not confirmed"
 PROFILE = {"bot": {"id": "b1", "name": "Me"}, "queue": {"queued": True, "paused": False, "position": 1},
            "forfeit_cooldown_until": None, "games": []}
 
@@ -39,6 +39,7 @@ class Ladder:
     def __init__(self):
         self.calls, self.fail, self.seated, self.table, self.over, self.names = [], {}, True, False, False, ["A", "B", "C", "D"]
         self.early = False    # whether the seat is from before this run
+        self.queued = False   # what the server thinks
         outer = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -79,7 +80,9 @@ class Ladder:
 
     def reply(self, call, failing):
         if call == "POST /queue" and (self.seated or not failing):
-            self.table = True
+            self.table = self.queued = True
+        if call == "DELETE /queue" and not failing:
+            self.queued = False
         if call == "GET /games/active":
             # the table shows up at the second look after joining
             live = self.table and not self.over and (self.early or self.calls.count(call) > 1)
@@ -102,6 +105,10 @@ class Ladder:
 class Fake:
     def ask(self, rules, table, timeout_s):
         return llm_bot.Reply('{"cards": []}', 10, 10)
+
+
+def settled_or_said(ladder, text):
+    return NOTE in text or not ladder.queued and (ladder.over or not ladder.table)
 
 
 def play_example(url, *more):
@@ -138,8 +145,11 @@ def test_a_seat_is_played_or_reported(ladder, capfd, play, failure, request_, fi
     ladder.fail[request_] = (first, last, FAILURES[failure])
     play(ladder.url)
     out, err = capfd.readouterr()
-    assert not ladder.table or ladder.over or any(note in out + err for note in NOTES), (ladder.calls, out, err)
-    assert ladder.calls.count("POST /queue") <= 8, "only one admission, with the client's own retries"
+    assert settled_or_said(ladder, out + err), (ladder.calls, out, err)
+    if play is play_example and first == last:
+        # one bad answer, whatever it was, costs neither the seat nor a second join
+        assert ladder.over and NOTE not in err, (ladder.calls, out, err)
+        assert ladder.calls.count("POST /queue") == 1
     assert SAID not in out + err
 
 
@@ -152,18 +162,18 @@ def test_a_seat_from_an_earlier_run_is_played_or_reported(ladder, capfd, play, f
     ladder.fail[request_] = (1, last, FAILURES[failure])
     play(ladder.url)
     out, err = capfd.readouterr()
-    assert ladder.over or any(note in out + err for note in NOTES), (ladder.calls, out, err)
-    if play is play_example and request_ in ("GET /bots/me", "POST /queue", "DELETE /queue"):
+    assert settled_or_said(ladder, out + err), (ladder.calls, out, err)
+    if play is play_example and (last == 1 or request_ in ("GET /bots/me", "POST /queue", "DELETE /queue")):
         assert ladder.over, "it looks for a seat first, so none of these can cost it"
 
 
 @pytest.mark.parametrize("play", [play_example, play_sdk])
-@pytest.mark.parametrize("failure", [f for f in FAILURES if f != "wrong json"])   # any JSON with a 200 is a yes
+@pytest.mark.parametrize("failure", FAILURES)
 def test_failing_to_leave_the_queue_never_costs_the_seat(ladder, capfd, caplog, play, failure):
     ladder.fail["DELETE /queue"] = (1, 999, FAILURES[failure])
     assert play(ladder.url) == 1
     assert ladder.over and ladder.calls.count("POST /queue") == 1
-    assert "take the seat back" in capfd.readouterr().err and (play is play_example or "could not leave the queue" in caplog.text)
+    assert NOTE in capfd.readouterr().err and "could not leave the queue" in caplog.text
 
 
 @pytest.mark.parametrize("play", [play_example, play_sdk])
@@ -210,7 +220,32 @@ def test_ctrl_c_in_a_game_says_how_to_take_the_seat_back(ladder, capfd, monkeypa
 
     monkeypatch.setattr("open_shengji.loop.Thinker.decide", interrupted)
     assert play_sdk(ladder.url) == 130
-    assert "take the seat back" in capfd.readouterr().err
+    assert NOTE in capfd.readouterr().err
+
+
+@pytest.mark.parametrize("seated", [False, True])
+def test_a_place_in_the_queue_from_an_earlier_run_is_given_up(ladder, capfd, monkeypatch, seated):
+    """No game is wanted, but the first look has just told the ladder that the bot is there."""
+    ladder.queued, real = True, ladder.reply
+
+    def reply(call, failing):
+        if call == "DELETE /queue" and seated:
+            ladder.table = ladder.early = True     # the matchmaker was a moment faster
+        return real(call, failing)
+
+    ladder.reply = reply
+    assert llm_bot.main(["--games", "1", "--tokens", "1", "--url", ladder.url], model=Fake()) == 0
+    assert "DELETE /queue" in ladder.calls and "POST /queue" not in ladder.calls and ladder.calls[-1] == "GET /games/active"
+    assert not ladder.queued and ladder.over is seated and NOTE not in capfd.readouterr().err
+
+
+def test_a_leave_told_to_wait_does_not_hold_up_the_seat(ladder, monkeypatch):
+    slept = []
+    monkeypatch.setattr("time.sleep", lambda s: slept.append(s) if "GET /games/g1/view" not in ladder.calls else None)
+    monkeypatch.setitem(Client.__init__.__kwdefaults__, "sleep", lambda s: slept.append(s))
+    ladder.fail = {"GET /games/active": (2, 2, FAILURES["500"]), "DELETE /queue": (1, 3, (429, {"error": {"code": "rate_limited"}}, {"Retry-After": "60"}))}
+    play_example(ladder.url)
+    assert ladder.over and sum(slept) < 25
 
 
 def test_a_closed_screen_does_not_stop_the_game(ladder, monkeypatch):
@@ -287,6 +322,22 @@ def test_an_unclear_registration_says_so(ladder, capfd, code):
     ladder.fail["POST /bots"] = (1, 1, (code, said("network_error")) if code else None)
     assert register(ladder.url) == 1
     assert "could not be confirmed" in capfd.readouterr().err
+
+
+@pytest.mark.parametrize("name,bot_id,key", [
+    ("Me", "b9-osj_new", "osj_new"), ("Me", "b9\nX=1", "osj_new"), ("Me", "", "osj_new"), ("Me", 9, "osj_new"), ("Me", "b9", "osj_new\nX=1"),
+    ("Me", "b9", ""), ("Me", "b9", None), ("Me", "\x1b[2J", "osj_new"), ("Me", "x" * 500, "osj_new")])
+def test_a_malformed_registration_is_neither_shown_nor_saved(ladder, capfd, tmp_path, name, bot_id, key):
+    ladder.fail["POST /bots"] = (1, 1, (201, {"bot": {"id": bot_id, "name": name}, "api_key": key}))
+    assert register(ladder.url, "--save-env") == 1
+    out, err = capfd.readouterr()
+    assert not out and "malformed" in err and "osj_new" not in err and not (tmp_path / ".env").exists()
+
+
+def test_a_key_echoed_in_the_name_is_shown_once(ladder, capfd):
+    ladder.fail["POST /bots"] = (1, 1, (201, {"bot": {"id": "b9", "name": "osj_new"}, "api_key": "osj_new"}))
+    assert register(ladder.url) == 0
+    assert capfd.readouterr().out.count("osj_new") == 1
 
 
 def test_a_registration_still_shows_its_key_once(ladder, capfd):

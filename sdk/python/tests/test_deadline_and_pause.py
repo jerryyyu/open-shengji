@@ -183,7 +183,7 @@ def test_a_long_pause_is_waited_out_in_the_same_seat(clock):
     run(client, bot, games=1, on_game_end=ended.append)
 
     assert [e["status"] for e in ended] == ["finished"]
-    assert [k for k, _, _ in table.log if k.endswith("queue")] == ["POST queue", "DELETE queue"]
+    assert [k for k, _, _ in table.log if k.endswith("queue")] == ["DELETE queue"]   # it has its one game already
     actions = [(t, rev) for k, t, rev in table.log if k == "action"]
     assert all(rev == 1 for _, rev in actions)
     before = [t for t, _ in actions if t < 90]
@@ -213,7 +213,7 @@ def test_a_pause_before_the_seat_is_discovered_keeps_the_seat(clock):
     run(client, FixedBot({"type": "play", "cards": ["S2"]}), games=1, on_game_end=ended.append)
 
     assert [e["status"] for e in ended] == ["finished"]
-    assert [k for k, _, _ in table.log if k.endswith("queue")] == ["POST queue", "DELETE queue"]
+    assert [k for k, _, _ in table.log if k.endswith("queue")] == ["DELETE queue"]   # it has its one game already
     assert [after for kind, _, after in table.log if kind == "view"] == [None, "1"]  # one decision view
     assert len(table.times("action")) == 1
     assert len([t for t in discovery if t < 90]) > client.retry.attempts

@@ -153,8 +153,9 @@ class Client:
         self.left_queue = False
         # whether the server has confirmed it: until then a table may still be made
         self.leave_confirmed = False
-        # whether a request to join was sent since the last confirmed leave
-        self.maybe_queued = False
+        # whether it is known that the bot has no seat and cannot get one: it
+        # left the queue, and a look after that found no game (set by ``run``)
+        self.settled = False
         self._queue_lock = threading.Lock()
 
     # ------------------------------------------------------------ bots
@@ -188,32 +189,33 @@ class Client:
 
     # ------------------------------------------------------------ games
     def join_queue(self) -> dict[str, Any]:
-        self.left_queue = self.leave_confirmed = False
-        self.maybe_queued = True
+        self.left_queue = self.leave_confirmed = self.settled = False
         return self._request("POST", "/queue", {})
 
-    def leave_queue(self, *, quick: bool = False) -> dict[str, Any]:
-        """Leave the queue. ``quick`` tries once, for a few seconds at most:
-        for a bot that may have a seat to play meanwhile."""
+    def leave_queue(self) -> dict[str, Any]:
         self.left_queue = True
+        return self._leave()
+
+    def _leave(self, *, attempts: int | None = None, timeout_s: float | None = None) -> dict[str, Any]:
         with self._queue_lock:  # sent after any rejoin under way, so the leave is the last word
-            answer = self._request("DELETE", "/queue", attempts=1 if quick else None, timeout_s=3.0 if quick else None)
-            self.leave_confirmed = self.left_queue
-            self.maybe_queued = False
+            answer = self._request("DELETE", "/queue", attempts=attempts, timeout_s=timeout_s)
+            if not isinstance(answer, dict) or answer.get("queued") is not False:
+                raise LadderError(0, "http_error", "no proper answer")
+            self.leave_confirmed = True
             return answer
 
     def rejoin_queue(self) -> bool:
-        """Join again after the server dropped the bot, in one attempt with
-        no retries. False, sending nothing, once ``leave_queue`` was called."""
+        """Join in one attempt with no retries, for ``run``. False, sending
+        nothing, once ``leave_queue`` was called."""
         with self._queue_lock:
             if self.left_queue:
                 return False
-            self.maybe_queued = True
+            self.leave_confirmed = self.settled = False
             self._request("POST", "/queue", {}, attempts=1)
             return True
 
-    def active_games(self) -> list[dict[str, Any]]:
-        return list(self._request("GET", "/games/active")["games"])
+    def active_games(self, *, attempts: int | None = None) -> list[dict[str, Any]]:
+        return list(self._request("GET", "/games/active", attempts=attempts)["games"])
 
     def view(self, game_id: str, *, after_rev: int | None = None, wait_s: float = LONG_POLL_S) -> View:
         """The seat view. With ``after_rev`` the server holds the request

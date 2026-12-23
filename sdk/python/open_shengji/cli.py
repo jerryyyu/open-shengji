@@ -33,7 +33,8 @@ PAGE_ENV = "BOT_PAGE"
 ENV_FILE = ".env"
 
 
-SEAT_NOTE = "If a game is under way, it goes on without you: run the same command again soon to take the seat back."
+SEAT_NOTE = ("Not confirmed: the bot may still be in the queue, or have a seat in a game that goes on without you. "
+             "Run the same command again soon to take the seat back.")
 
 
 class Stop(Exception):
@@ -128,6 +129,7 @@ def main(bot: Bot, argv: list[str] | None = None) -> int:
     if args.save_env and not args.register:
         parser.error("--save-env goes with --register")
     say: Callable[[str], Any] = (lambda _line: None) if args.quiet else (lambda line: print(cleaner.clean(line).replace("\n", "?"), flush=True))
+    args.settled = lambda: True   # nothing is unsettled before the first request to play
     try:
         try:
             site_url(args.url)
@@ -138,14 +140,12 @@ def main(bot: Bot, argv: list[str] | None = None) -> int:
             return _register(args)
         return _play(bot, args, key, say)
     except KeyboardInterrupt:
-        print("Stopped." if args.register else f"Stopped. {SEAT_NOTE}", file=sys.stderr)
+        print("Stopped." if args.settled() else f"Stopped. {SEAT_NOTE}", file=sys.stderr)
         return 130
     except Exception as exc:  # noqa: BLE001 - every failure becomes one line; -v shows the rest
         if args.verbose:   # where it failed and what kind of error; its text could quote a server
             print("Traceback (most recent call last):\n" + "".join(traceback.format_tb(exc.__traceback__)) + type(exc).__name__, file=sys.stderr)
-        # a seat can be from this run or from an earlier one, so any failure to play mentions it
-        note = "" if args.register or isinstance(exc, Stop) else f" {SEAT_NOTE}"
-        print(_explain(exc, args) + note, file=sys.stderr)
+        print(_explain(exc, args) + ("" if args.settled() else f" {SEAT_NOTE}"), file=sys.stderr)
         return 1
 
 
@@ -210,22 +210,23 @@ def _register(args: argparse.Namespace) -> int:
     client = Client(base_url=args.url, retry=Retry(attempts=1))
     try:
         reg: Registration = client.register(args.register, args.description)
-        if not re.fullmatch(r"[\x21-\x7e]{1,200}", reg.api_key):
-            raise ValueError("not a key")
     except LadderError as exc:
         if exc.status == 0 or exc.status >= 500 and exc.code == "http_error":
             why = exc.message if exc.status == 0 else f"HTTP {exc.status}"
             raise Stop(f"Registration could not be confirmed ({why}). Check whether "
                        f'"{args.register}" was registered before trying again.') from None
         raise
+    # These go on the screen and into a file, so they must look like what the spec says; the name printed is our own.
+    if not (_plain(reg.api_key) and _plain(reg.bot_id)) or reg.api_key in reg.bot_id:
+        raise Stop(f"The server's answer to the registration was malformed, so nothing was saved. "
+                   f'"{args.register}" may be registered without a usable key.')
     page = bot_url(args.url, reg.bot_id)
-    clean = Cleaner().clean
-    print(clean(f'Registered "{reg.name}" ({reg.bot_id}).'))
+    print(f'Registered "{args.register}" ({reg.bot_id}).')
     print(f"Key (shown once, keep it secret): {reg.api_key}")
     print(f"Bot page: {page}")
     script = Path(sys.argv[0]).name or "my_bot.py"
     if target is not None:
-        save_env(target, {KEY_ENV: reg.api_key, URL_ENV: args.url, PAGE_ENV: page})   # ``page`` is percent-encoded
+        save_env(target, {KEY_ENV: reg.api_key, URL_ENV: args.url, PAGE_ENV: page})
         print(f"Saved {KEY_ENV}, {URL_ENV} and {PAGE_ENV} to {target}.")
         print(f"Next: python {script}")
     else:
@@ -235,11 +236,16 @@ def _register(args: argparse.Namespace) -> int:
     return 0
 
 
+def _plain(value: Any) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", value) is not None
+
+
 def _play(bot: Bot, args: argparse.Namespace, key: str | None, say: Callable[[str], Any]) -> int:
     if not key:
         raise Stop(f"Set {KEY_ENV} to your bot's key (or put it in {ENV_FILE}), "
                    f"or register a bot with --register NAME --save-env.")
     client = Client(key, base_url=args.url)
+    args.settled = lambda: client.settled   # until the end of ``run``, a seat may exist, perhaps from an earlier run
     me = client.me()
     bot_info = me.get("bot") or {}
     say(f"Playing as {bot_info.get('name')} ({bot_info.get('id')}). Bot page: {bot_url(args.url, bot_info['id'])}")

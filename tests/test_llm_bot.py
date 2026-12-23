@@ -19,7 +19,7 @@ sys.path[:0] = [str(ROOT), str(ROOT / "examples")]
 import llm_bot  # noqa: E402
 from greedy_bot import GreedyBot  # noqa: E402
 from llm_bot import LadderRun, LLMBot, Meter, ModelError, Reply  # noqa: E402
-from open_shengji import LadderError  # noqa: E402
+from open_shengji import Client  # noqa: E402
 from runner.local import LocalTable  # noqa: E402
 from shengji_engine.cards import Ordering  # noqa: E402
 from shengji_engine.enumerate import iter_follow_actions  # noqa: E402
@@ -445,81 +445,51 @@ def test_a_slow_command_is_stopped_and_a_failing_one_reported(tools):
 
 
 # ------------------------------------------------------------------ the ladder loop
-class FakeClient:
-    base_url = "https://example.com/api/ladder"
-
-    def __init__(self, live=()):
-        self.live, self.left, self.games = list(live), 0, set()
-        self.closing = self.maybe_queued = False
-
-    def active_games(self):
-        self.games |= set(self.live)
-        return [{"id": g, "status": "active", "seat": 0} for g in self.live]
-
-    def leave_queue(self, quick=False):
-        self.left += 1
-
-
 @pytest.fixture
 def ladder(monkeypatch):
     """A ladder run whose games just use up tokens."""
-    def make(meter, *, games=3, live=(), use=1000, during=None):
-        client, said = FakeClient(live), []
-        bot = LLMBot(Fake(), meter)
-        ladder = LadderRun(bot, client, games=games, game_tokens=1000, say=said.append)
+    def make(meter, *, games=3, use=1000, during=None):
+        said = []
+        ladder = LadderRun(LLMBot(Fake(), meter), games=games, game_tokens=1000, say=said.append)
 
-        def game(game_id, on_view):
-            on_view({"game_id": game_id, "status": "active"})
-            if during:
-                during(ladder)
-            meter.tokens += use
-            return {"game_id": game_id, "status": "finished", "decision": None}
+        def fake_run(_client, _bot, *, again, on_view, on_game_end, **_hooks):
+            while again():
+                view = {"game_id": f"g{ladder.played}", "status": "finished", "decision": None}
+                on_view(view)
+                if during:
+                    during(ladder)
+                meter.tokens += use
+                on_game_end(view)
 
-        def fake_play(_client, game_id, _bot, on_view):
-            client.live.remove(game_id)
-            return game(game_id, on_view)
-
-        def fake_run(_client, _bot, *, games, on_view, on_game_end, **_hooks):
-            assert games == 1
-            game_id = f"g{ladder.played}"
-            client.games.add(game_id)
-            on_game_end(game(game_id, on_view))
-
-        monkeypatch.setattr(llm_bot, "play_game", fake_play)
         monkeypatch.setattr(llm_bot, "run", fake_run)
-        return ladder, client, said
+        ladder.start = lambda: ladder.play(Client("osj_x", base_url="https://example.com/api/ladder"))
+        return ladder, said
     return make
 
 
 def test_games_and_tokens_are_capped_between_games(ladder):
-    run, client, said = ladder(Meter(10_000))
-    run.play()
+    run, said = ladder(Meter(10_000))
+    run.start()
     assert run.played == 3 and "3 of 3 games" in said[-1]
-    run, client, said = ladder(Meter(2500))
-    run.play()
+    run, said = ladder(Meter(2500))
+    run.start()
     assert run.played == 2 and "500 tokens left" in said[-1]
-    run, _, said = ladder(Meter(5000), use=3000)
-    run.play()
+    run, said = ladder(Meter(5000), use=3000)
+    run.start()
     assert run.played == 1 and "needs about 3,000" in said[-1], "a dearer game raises the estimate"
 
 
-def test_a_game_already_under_way_is_finished_even_without_tokens(ladder):
-    run, _, said = ladder(Meter(10), live=["old"], use=0)
-    run.play()
-    assert run.played == 1 and said[-1].startswith("Done:")
-
-
 def test_ctrl_c_finishes_the_game_and_a_second_one_quits(ladder):
-    run, client, said = ladder(Meter(10**6), during=lambda r: r.stop())
-    run.play()
-    assert run.played == 1 and any("you asked to stop" in line for line in said)
+    run, said = ladder(Meter(10**6), during=lambda r: r.stop())
+    run.start()
+    assert run.played == 1 and "you asked to stop" in said[-1]
     with pytest.raises(KeyboardInterrupt):
         run.stop()
 
 
 def test_a_model_that_stopped_working_gets_no_new_game(ladder):
-    run, _, said = ladder(Meter(10**6), during=lambda r: setattr(r.bot, "dead", "HTTP 401"))
-    run.play()
+    run, said = ladder(Meter(10**6), during=lambda r: setattr(r.bot, "dead", "HTTP 401"))
+    run.start()
     assert run.played == 1 and "HTTP 401" in said[-1]
 
 
@@ -527,21 +497,9 @@ def test_a_game_of_mostly_fallback_moves_is_the_last(ladder):
     def during(run):
         run.bot.meter.decisions += 10
         run.bot.meter.fallbacks["malformed"] += 3
-    run, _, said = ladder(Meter(10**6), during=during)
-    run.play()
+    run, said = ladder(Meter(10**6), during=during)
+    run.start()
     assert run.played == 1 and "fallback moves" in said[-1]
-
-
-def test_a_lost_connection_is_retried_but_a_refused_key_is_not(ladder, monkeypatch, quick):
-    run, client, _ = ladder(Meter(10**6), games=1)
-    answers = [LadderError(0, "network_error", ""), LadderError(503, "ladder_paused", "")]
-    real = client.active_games
-    monkeypatch.setattr(client, "active_games", lambda: (_ for _ in ()).throw(answers.pop()) if answers else real())
-    run.play()
-    assert run.played == 1
-    monkeypatch.setattr(client, "active_games", lambda: (_ for _ in ()).throw(LadderError(401, "unauthorized", "")))
-    with pytest.raises(LadderError):
-        run.play()
 
 
 def test_practice_prints_what_a_round_used(capsys):
@@ -707,12 +665,13 @@ def test_a_game_whose_end_was_never_seen_still_counts(made_up, capfd):
     assert made_up.calls.count("POST /queue") <= 1 and "1 of 1 games played" in capfd.readouterr().out
 
 
-def test_a_wait_that_broke_off_is_never_followed_by_another_join(made_up, capfd):
-    """A seat can have come and gone unseen, and nothing the ladder shows afterwards rules that out."""
-    active = iter([(200, {"games": []}), (500, {})])
-    made_up.on |= {"GET /games/active": lambda: next(active, (200, {"games": []})), "POST /queue": once((200, {}), (401, {}))}
-    assert made_up.play("--games", "3") == 0
-    assert made_up.calls.count("POST /queue") == 1 and "may have been missed" in capfd.readouterr().out
+def test_a_long_outage_ends_the_run_without_another_join(made_up, capfd):
+    """A game can have come and gone in that time, so the wait is not taken up again."""
+    looks = iter([(200, {"games": []}), *[(500, {})] * 6])
+    made_up.on |= {"GET /games/active": lambda: next(looks, (200, {"games": []})), "POST /queue": once((200, {}), (401, {}))}
+    assert made_up.play("--games", "3") == 1
+    assert made_up.calls.count("POST /queue") == 1 and made_up.calls[-2:] == ["DELETE /queue", "GET /games/active"]
+    assert "Not confirmed" not in capfd.readouterr().err
 
 
 def test_a_seat_found_after_a_broken_wait_is_played(made_up, capfd):
@@ -751,44 +710,25 @@ def test_a_game_that_was_already_over_does_not_count(made_up, capfd):
     assert "POST /queue" in made_up.calls and "games played" not in capfd.readouterr().out
 
 
-def test_a_stop_just_before_joining_wins(made_up, monkeypatch):
-    real, stopped = LadderRun.why_stop, []
+def test_a_stop_as_the_bot_joins_is_followed_by_a_leave(made_up, monkeypatch):
+    runs, real = [], LadderRun.play
+    monkeypatch.setattr(LadderRun, "play", lambda run, client: runs.append(run) or real(run, client))
+    made_up.on["POST /queue"] = lambda: runs[0].stop() or (200, {})
+    assert made_up.play() == 0
+    assert made_up.calls.count("POST /queue") == 1 and made_up.calls[-2:] == ["DELETE /queue", "GET /games/active"]
 
-    def why_stop(run):
-        why = real(run)
-        if not stopped:
-            stopped.append(run.stop())
-            for _ in range(200):       # until the leave has been sent and answered
-                if "DELETE /queue" in made_up.calls and run.client.leave_confirmed:
-                    break
-                threading.Event().wait(0.01)
-        return why
 
-    monkeypatch.setattr(LadderRun, "why_stop", why_stop)
-    made_up.on["POST /queue"] = (401, {})
+def test_a_stop_before_the_first_look_joins_nothing(made_up, monkeypatch):
+    real = LadderRun.play
+    monkeypatch.setattr(LadderRun, "play", lambda run, client: run.stop() or real(run, client))
     assert made_up.play() == 0
     assert "POST /queue" not in made_up.calls
-
-
-def test_a_stop_during_the_join_leaves_after_it(made_up, monkeypatch):
-    runs, real = [], LadderRun.play
-    monkeypatch.setattr(LadderRun, "play", lambda run: runs.append(run) or real(run))
-
-    def join():
-        runs[0].stop()
-        threading.Event().wait(0.3)     # a leave that did not wait its turn would arrive now
-        made_up.calls.append("joined")
-        return 200, {}
-
-    made_up.on["POST /queue"] = join
-    assert made_up.play() == 0
-    assert made_up.calls.index("joined") < made_up.calls.index("DELETE /queue") and made_up.calls.count("POST /queue") == 1
 
 
 def test_the_ladder_key_needs_https(made_up, monkeypatch):
     sent = []
     monkeypatch.setattr(llm_bot.sdk_cli, "main", lambda *a: sent.append(a) or 0)
-    monkeypatch.setattr(LadderRun, "play", lambda run: sent.append(run))
+    monkeypatch.setattr(LadderRun, "play", lambda run, client: sent.append(run))
     for args in (["--tokens", "5", "--games", "1"], ["--register", "Name"]):
         with pytest.raises(SystemExit) as err:
             llm_bot.main([*args, "--url", "http://ladder.example.com/api/ladder"], model=Fake())
@@ -819,7 +759,7 @@ def test_a_ladder_that_quotes_the_key_back_gets_it_nowhere(made_up, status, capf
     made_up.on |= {"GET /games/active": active, "GET /games/g1/view": (200, view) if status == 200 else (status, quote)}
     assert made_up.play() == (0 if status == 200 else 1)
     out, err = capfd.readouterr()
-    assert "Seated" in out if status == 200 else "HTTP" in err or "refused" in err
+    assert "Seated" in out if status == 200 else "problem with the ladder" in err
     for text in (out, err, caplog.text):
         assert LADDER_KEY not in text
 

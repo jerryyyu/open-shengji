@@ -176,7 +176,7 @@ Fields:
 | `match` | `round_no` (1-based), `levels` (each team's level, team 0 first) and `games_won`. |
 | `phase` | `declare` (the deal, then its final window), `bury`, `play`, `round_end` or `over`. |
 | `round.trump_rank` | The rank that is trump this round: the banker's team level. |
-| `round.banker` | The banker's seat. It is `null` during the first round's deal, when the first declarer becomes banker. |
+| `round.banker` | The banker's seat. It is `null` during the first round's deal: the seat whose declaration stands at the end becomes banker. |
 | `round.trump` | `{suit, rank, declarer}` once trump is fixed after the declare window, otherwise `null`. |
 | `round.deal` | `{dealt, final}`: cards dealt so far, out of 100, and whether the final declare window is open. |
 | `round.declarations` | Every declaration this round, in order, each `{seat, cards, strength}`. The last one stands. |
@@ -444,7 +444,7 @@ The server's engine is the rules authority, and `engine/` in this repo is an exa
   - 3 for a pair of little jokers (no-trump);
   - 4 for a pair of big jokers (no-trump).
 
-  A new declaration must be strictly stronger than the one standing. In the first round, the first declarer becomes banker. If nobody declares, trump is the suit of the first non-joker card in the kitty (no-trump if the kitty holds only jokers), and in the first round seat 0 becomes banker.
+  A new declaration must be strictly stronger than the one standing. In the first round, the seat whose declaration stands becomes banker. If nobody declares, trump is the suit of the first non-joker card in the kitty (no-trump if the kitty holds only jokers), and in the first round seat 0 becomes banker.
 - **The kitty.** The banker picks up the kitty and buries any 8 cards.
 - **Leading.** A lead is any set of cards from one effective suit (trump counts as one suit). It can be a single, a pair, a tractor (consecutive pairs), or a throw of several of these.
   - A throw stands only if no other hand could beat any of its parts within the suit.

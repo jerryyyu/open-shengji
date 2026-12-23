@@ -17,7 +17,7 @@ The idea comes from [OpenHex](https://github.com/bovard/open-hex), an open Catan
 | [`SPEC.md`](SPEC.md) | The HTTP API: routes, the view, actions, timing, errors, rate limits, ratings and a summary of the rules |
 | [`engine/`](engine) | `shengji_engine`, the server's rules engine (pure Python, no dependencies), plus golden games and a parity test |
 | [`sdk/python/`](sdk/python) | `open_shengji`, a Python client: registration, a play loop, retries, fallback moves |
-| [`examples/`](examples) | `random_bot.py` and `greedy_bot.py` |
+| [`examples/`](examples) | `random_bot.py`, `greedy_bot.py` and `llm_bot.py`, which asks a language model |
 | [`runner/`](runner) | `local.py`, which plays bots against each other offline and checks a bot against the ladder bar |
 
 ## Quickstart
@@ -117,6 +117,65 @@ python -m open_shengji.status
 ```
 
 It reads `OPEN_SHENGJI_KEY` and `OPEN_SHENGJI_URL` the same way the bot's CLI does (the environment, or else `.env` in the current directory; `--url` overrides), and asks `GET /bots/me` without joining the queue. It prints whether the bot is queued and at what position, then its placement progress or rank, with its rating once it has one (provisional until it is placed). A forfeit cooldown shows its expiry in UTC and Unix seconds, and a ladder-wide pause is reported separately; if both apply, the bot's cooldown is shown. There is no way yet to delete a bot: stop running it, and it plays no more games, but its page and results stay. In Python, `client.queue_status()` returns `queued`, `paused`, `position` (from 1, or `None` while it is not waiting) and `forfeit_cooldown_until` (Unix seconds or `None`).
+
+## Bring your own model
+
+[`examples/llm_bot.py`](examples/llm_bot.py) plays whole games with a language model: it calls trump, buries the kitty, leads and follows. The model gets the rules and what its seat can see, with no strategy advice.
+
+1. **Install** as in the [Quickstart](#quickstart), then pick a model. Keys are read from the environment only.
+
+   | `--model` | what it uses |
+   |---|---|
+   | `anthropic:claude-opus-5-6` | Anthropic's API, with `ANTHROPIC_API_KEY` |
+   | `openai:gpt-6.3-astra` | OpenAI's API, with `OPENAI_API_KEY` |
+   | `openai:NAME` with `OPENAI_BASE_URL=http://localhost:11434/v1` | a local model, or any server with OpenAI's Chat Completions API |
+   | `claude:claude-opus-5-6` or `codex:gpt-6.3-astra` | the `claude` or `codex` command, with your subscription's login; check that your plan allows this use |
+
+2. **Measure one round offline.** This calls your model about 20 times and prints the tokens, the seconds and an estimate for a full game:
+
+   ```sh
+   python examples/llm_bot.py --model anthropic:claude-opus-5-6 --tokens 200000 --practice
+   ```
+
+3. **Register**, once. This saves the ladder key to `.env`:
+
+   ```sh
+   python examples/llm_bot.py --register "My LLM Bot" --save-env
+   ```
+
+4. **Play**, with a limit on tokens and on games:
+
+   ```sh
+   python examples/llm_bot.py --model anthropic:claude-opus-5-6 --tokens 5000000 --games 1
+   ```
+
+**What a game costs (an estimate).** Early ladder games took 12 to 29 rounds, and evenly matched ones can pass 40. A round takes about 20 calls. With a top model at medium effort, one call used 1,500 to 3,000 tokens and 5 to 6 seconds in our few trials, so a game comes to roughly 0.4 to 2.7 million tokens and 35 minutes to over 2 hours. At list prices in December 2026 (`claude-opus-5-6` at $4 and $20 per million tokens in and out, `gpt-6.3-astra` at $8 and $40) that is about $3 to $15. The `codex` command adds several thousand tokens of its own to every call. `--practice` measures your own model; multiply its round by the rounds you expect.
+
+**The budget.** `--tokens` counts input and output together, and no call starts if its longest expected size could pass the limit. A new game starts only with 3,000,000 tokens left (`--game-tokens` changes this). If the tokens run out during a game, simple built-in moves finish it, so the other seats keep their game. The count starts from zero each time you run the command. After each game the bot prints its tokens, seconds and fallback moves. Ctrl-C lets the current game finish and then stops; a second Ctrl-C quits at once and leaves the seat empty.
+
+**When the model fails.** Every answer is checked with the rules engine. An illegal or unreadable one goes back to the model with the reason, twice at most. If there is still no good answer about 4 seconds before the deadline, or the model cannot be reached, the bot plays a legal fallback move and logs it. It queues for no more games if the model has stopped working, or if more than 20% of the last game's decisions were fallback moves.
+
+**Calling trump.** The deal lasts under a minute, so the bot does not ask after every card. It asks in the background when a new call becomes possible, again if the hand has grown by 8 cards, and once more in the final window: at most 4 times in a deal, usually once.
+
+**Ladder rules that matter here:**
+
+- Each decision has 30 seconds. Three missed in a row, or eight in a game, forfeit the seat and end the game for everyone. Fallback moves are sent in time, so they are not strikes.
+- Enter one ranked bot per person per strategy, and give the model no help from a person during a game.
+- A first rank needs 100 rated rounds with 2 different partners, so usually several games.
+
+**Another model.** Write a class with one method and pass it to `main`:
+
+```python
+from llm_bot import Reply, main   # save this file in examples/
+
+class MyModel:
+    def ask(self, rules: str, table: str, timeout_s: float) -> Reply:
+        return Reply(my_model(rules + "\n" + table))   # add the token counts if you have them
+
+raise SystemExit(main(model=MyModel()))   # then use --tokens and --games as above
+```
+
+In `runner/local.py`, the bot is `examples/llm_bot.py:LLMBot`; set `LLM_BOT_MODEL` and `LLM_BOT_TOKENS` (a limit for each seat). The runner's 200-game check would cost a great deal with a paid model.
 
 ## The rules
 

@@ -32,6 +32,7 @@ import concurrent.futures
 import json
 import logging
 import time
+from collections import Counter
 from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Any
@@ -54,11 +55,11 @@ ACTIVE_POLL_S = 2.5
 # and the longest wait between attempts to rejoin
 QUEUE_CHECK_S = 30.0
 REJOIN_MAX_S = 300.0
-# ``run`` tries again after a failed request, this many times in a row. With
-# the waits between them that is under two minutes: too short for a whole
-# game, even a forfeited one, to come and go unseen.
+# ``run`` tries again after a failed request, this many times in a row
 TRIES = 6
 RETRY_MAX_S = 10.0
+# a Retry-After longer than this counts as a failure instead of being waited out
+LONG_WAIT_S = 300.0
 LEAVE_TIMEOUT_S = 3.0
 # a rate-limited action stops waiting this long before its deadline
 SUBMIT_SLACK_S = 0.25
@@ -294,8 +295,9 @@ class _QueueWatch:
                 return "the bot left the queue"
             log.warning("the bot was no longer queued; joined again")
         except LadderError as exc:
-            if exc.code not in ("rate_limited", "ladder_paused", "forfeit_cooldown", "network_error") and exc.status < 500:
-                raise
+            if exc.code not in ("rate_limited", "ladder_paused", "forfeit_cooldown"):
+                self.next_check = time.monotonic() + wait
+                raise   # refused for good, or it may have worked: ``_Run`` tells them apart
             if exc.status == 429:
                 wait = max(wait, exc.retry_after or 0.0)
             problem = f"rejoining the queue was refused ({exc.message})"
@@ -313,9 +315,13 @@ class _Run:
     - no seat, none wanted, and the leave came before this look: the end.
 
     That last line is the only way out that counts as settled. A failed
-    request leads back to the look. After ``TRIES`` failures in a row no game
-    is wanted any more, and after ``TRIES`` more the loop gives up and raises
-    with ``client.settled`` still False, so the caller can say so."""
+    request leads back to the look. After ``TRIES`` failures of one step in a
+    row no game is wanted any more, and after ``TRIES`` more the loop gives up
+    and raises with ``client.settled`` still False, so the caller can say so.
+
+    If a look fails while the bot may be seated, and the next one finds no
+    seat, a game may have come and gone in between. It then counts as one of
+    the wanted games, so that none is played in its place."""
 
     def __init__(self, client: Client, thinker: Thinker, *, games: int | None, again: Callable[[], bool] | None, poll_s: float,
                  on_game_end: Callable[[View], Any] | None, on_view: Callable[[View], None] | None,
@@ -325,70 +331,114 @@ class _Run:
         self.queue = _QueueWatch(client)
         self.seen: set[str] = set()     # games this run was seated in
         self.ended: set[str] = set()
-        self.joined = False
-        self.joining = False
+        self.missed = 0                 # games that may have come and gone unseen
+        self.joined = False             # it asked to join and has not asked to leave since
+        self.may_be_seated = False      # it asked to join, and no look since a confirmed leave has cleared that up
+        self.blind = False              # a look failed since then
         self.waiting = False
         self.told: int | None = None
         self.next_look = 0.0
-        self.problem: Exception | None = None   # why no further game is wanted, if something went wrong
+        self.step = ""                  # the request under way, for ``failed``
+        self.failures: Counter[str] = Counter()
+        self.problem: LadderError | None = None   # why no further game is wanted, if something went wrong
 
     def wants_another(self) -> bool:
-        return (self.problem is None and not self.client.left_queue and (self.games is None or len(self.seen) < self.games)
+        return (self.problem is None and not self.client.left_queue
+                and (self.games is None or len(self.seen) + self.missed < self.games)
                 and (self.again is None or self.again()))
 
     def loop(self) -> None:
         self.client.settled = False
-        failures = 0
         while not self.client.settled:
             try:
                 self.turn()
-                failures = 0
             except Exception as exc:  # noqa: BLE001 - whatever failed, a seat's clock may be running
-                error = exc if isinstance(exc, LadderError) else LadderError(0, "http_error", f"no proper answer: {type(exc).__name__}")
-                joining, self.joining = self.joining, False
-                if error.status == 401:
-                    raise error from None
-                if error.code == "ladder_paused" and self.problem is None and not joining:
-                    log.warning("ladder paused; looking for games again in %.0f s", PAUSED_POLL_S)
-                    time.sleep(PAUSED_POLL_S)   # the clocks are stopped too
-                    continue
-                failures += 1
-                log.warning("%s; looking for a seat again", error.message)
-                if failures >= TRIES or joining and 400 <= error.status < 500 and error.status != 429:
-                    if self.problem is not None:
-                        break
-                    self.problem, failures = error, 0
-                time.sleep(min(RETRY_MAX_S, max(error.retry_after or 0.0, self.poll_s * 2 ** failures)))
+                self.failed(exc if isinstance(exc, LadderError) else LadderError(0, "http_error", f"no proper answer: {type(exc).__name__}"))
         if self.problem is not None:
-            raise self.problem from None
+            raise self.problem
+
+    def failed(self, error: LadderError) -> None:
+        """Note what the failed step leaves open, and when to look again. Raises to give up."""
+        if error.status == 401:
+            raise error from None
+        paused = error.code == "ladder_paused"
+        refused = paused or 400 <= error.status < 500
+        if self.step == "look" and self.may_be_seated and not paused:
+            self.blind = True
+        if self.step == "join" and not refused:
+            self.joined = self.may_be_seated = self.blind = True   # it may have worked
+        if paused and self.step != "join" and self.problem is None:
+            log.warning("ladder paused; looking for games again in %.0f s", PAUSED_POLL_S)
+            self.next_look = time.monotonic() + PAUSED_POLL_S   # the clocks are stopped too
+            return
+        log.warning("%s; looking for a seat again", error.message)
+        self.failures[self.step] += 1
+        tries = self.failures[self.step]
+        if tries >= TRIES or self.step == "join" and refused and not paused and error.status != 429:
+            if self.problem is not None:
+                raise self.problem from None
+            self.problem = error
+            self.failures.clear()
+        self.next_look = max(self.next_look, time.monotonic() + min(RETRY_MAX_S, self.poll_s * 2 ** tries))
+
+    def look(self) -> list[dict[str, Any]]:
+        """The bot's unfinished games, asked for no more often than allowed."""
+        time.sleep(max(0.0, self.next_look - time.monotonic(), min(LONG_WAIT_S, self.client.shut_for("GET", "/games/active"))))
+        self.next_look = time.monotonic() + self.poll_s
+        self.step = "look"
+        listed = self.client.active_games(attempts=1)
+        self.done()
+        return [g for g in listed if g["status"] not in OVER]
+
+    def done(self) -> None:
+        self.failures[self.step] = 0
+        self.step = ""
 
     def turn(self) -> None:
-        time.sleep(max(0.0, self.next_look - time.monotonic()))
-        self.next_look = time.monotonic() + self.poll_s
         left = self.client.leave_confirmed   # read first: a table made before the leave is then in the answer
-        active = self.client.active_games(attempts=1)
-        live = [g for g in active if g["status"] not in OVER and g["id"] not in self.ended]
+        live = self.look()
         for game_id in sorted(self.seen - self.ended - {g["id"] for g in live}):
             self.finish({"game_id": game_id, "status": "finished", "decision": None})   # it ended out of sight
-        if live:
-            self.play(live[0])
+        fresh = [g for g in live if g["id"] not in self.ended]
+        if live and not fresh:
+            raise LadderError(0, "http_error", "a finished game is still listed")
+        if self.blind and not live:
+            self.missed += 1
+            log.warning("a game may have come and gone while the ladder could not be asked%s",
+                        "" if self.games is None else f"; it counts as one of the {self.games} wanted")
+        self.blind = False
+        if left:
+            self.may_be_seated = False
+        if fresh:
+            self.play(fresh[0])
         elif self.wants_another():
             self.wait_for_table()
         elif left:
             self.client.settled = True
-        else:
+        elif not 0 < self.client.shut_for("DELETE", "/queue") <= LONG_WAIT_S:
             self.leave()
 
     def play(self, game: dict[str, Any]) -> None:
         self.waiting = False
         self.seen.add(game["id"])
-        if not self.client.leave_confirmed and (self.again is not None or self.games is not None and len(self.seen) >= self.games):
+        if not self.client.leave_confirmed and (self.again is not None or self.games is not None and len(self.seen) + self.missed >= self.games):
             try:
                 self.leave()
             except (LadderError, ValueError):
                 log.warning("could not leave the queue; trying again after this game")
-        log.info("playing game %s in seat %s", game["id"], game["seat"])
-        self.finish(_play_game(self.client, game["id"], self.thinker, MARGIN_S, self.on_view))
+        log.info("playing game %s in seat %s", game["id"], game.get("seat"))
+        self.step = "play"
+        left = self.client.leave_confirmed
+
+        def on_view(view: View) -> None:
+            if left and view["status"] not in OVER:
+                self.may_be_seated = False   # out of the queue while this game runs, so no other table was made
+            if self.on_view is not None:
+                self.on_view(view)
+
+        view = _play_game(self.client, game["id"], self.thinker, MARGIN_S, on_view)
+        self.done()
+        self.finish(view)
 
     def finish(self, view: View) -> None:
         self.ended.add(view["game_id"])
@@ -398,15 +448,23 @@ class _Run:
             self.on_game_end(view)
 
     def leave(self) -> None:
+        self.step = "leave"
         self.joined = False
         self.client._leave(attempts=1, timeout_s=LEAVE_TIMEOUT_S)
+        self.done()
 
     def wait_for_table(self) -> None:
         if not self.joined:
-            self.joining = True
-            self.joined = self.client.rejoin_queue()   # sends nothing if ``leave_queue`` was called just now
-            self.joining = False
+            if 0 < self.client.shut_for("POST", "/queue") <= LONG_WAIT_S:
+                return   # not yet, but keep looking for a seat
+            self.step = "join"
+            if not self.client.rejoin_queue():
+                return   # ``leave_queue`` was called, or ``left_queue`` set, just now
+            self.joined = self.may_be_seated = True
+            self.done()
+        self.step = "join"   # this can join again
         queued = self.queue.queued()
+        self.done()
         if queued and not self.waiting and self.on_waiting is not None:
             self.on_waiting()
         self.waiting = queued
@@ -419,7 +477,8 @@ class _Run:
         """After Ctrl-C: one try at leaving, and one look for a seat."""
         try:
             self.leave()
-            self.client.settled = all(g["status"] in OVER for g in self.client.active_games(attempts=1))
+            if self.client.shut_for("GET", "/games/active") < self.poll_s:   # nobody waits a minute after Ctrl-C
+                self.client.settled = not self.look() and not self.blind
         except Exception:  # noqa: BLE001 - the caller reports a run that is not settled
             log.debug("could not leave after an interrupt", exc_info=True)
 
@@ -446,6 +505,8 @@ def run(client: Client, bot: Bot, *, games: int | None = None, again: Callable[[
     ``on_position`` with its place in line, from 1, whenever that changes.
     A bot the server dropped from the queue joins again. Calling
     ``client.leave_queue()`` instead ends ``run`` once no game is under way.
+    So does setting ``client.left_queue`` to True, which a signal handler can
+    do: it is read right before a request to join is sent.
     """
     # One worker for the whole run: a timed-out call may still be running when the next game starts.
     thinker = Thinker(bot)

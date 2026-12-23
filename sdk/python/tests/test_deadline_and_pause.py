@@ -111,7 +111,7 @@ class Table:
             self.log.append((f"{method} queue", t, None))
             return 200, {"queued": method == "POST"}, {}
         if path == "/games/active":
-            return 200, {"games": [{"id": "g_1", "seat": 0, "status": "active"}]}, {}
+            return 200, {"games": [{"id": "g_1", "seat": 0, "status": "active"}] if self.rev == 1 else []}, {}
         if path.endswith("/view"):
             self.log.append(("view", t, params.get("after_rev")))
             refusal = self.view_rule(t)

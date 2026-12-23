@@ -838,11 +838,11 @@ class LadderRun:
         self.before = (0, 0, 0)   # tokens, decisions and fallback moves when the last game ended
         self.shaky = False        # too much of the last game was not the model's
 
-    def stop(self, *_signal: Any) -> None:
+    def stop(self, client: Client) -> None:
         """Ctrl-C once: play the current game out, or leave the queue if there is none. Twice: quit now."""
         if self.stopping:
             raise KeyboardInterrupt
-        self.stopping = True
+        self.stopping = client.left_queue = True   # the SDK reads this right before it joins
         self.say("Stopping: a game under way is played to its end first. Ctrl-C again quits at once, which loses the seat.")
 
     def why_stop(self) -> str | None:
@@ -886,9 +886,9 @@ class LadderRun:
             quietly(progress.game_over)(view)
             self.ended()
 
-        run(client, self.bot, again=lambda: self.why_stop() is None, on_view=quietly(progress.view), on_game_end=game_end,
+        run(client, self.bot, games=self.games, again=lambda: self.why_stop() is None, on_view=quietly(progress.view), on_game_end=game_end,
             on_waiting=quietly(progress.waiting), on_position=quietly(progress.position))
-        self.say(f"Done: {self.why_stop()}.")
+        self.say(f"Done: {self.why_stop() or 'a game may have been missed, and it counts as played'}.")
 
 
 def main(argv: list[str] | None = None, model: Model | None = None) -> int:
@@ -964,7 +964,7 @@ def main(argv: list[str] | None = None, model: Model | None = None) -> int:
         return 1
     client = Client(_clean_key(sdk_cli.KEY_ENV, key), base_url=url)
     ladder = LadderRun(bot, games=args.games, game_tokens=args.game_tokens, say=say)
-    old = {s: signal.signal(s, ladder.stop) for s in (signal.SIGINT, signal.SIGTERM)}
+    old = {s: signal.signal(s, lambda *_: ladder.stop(client)) for s in (signal.SIGINT, signal.SIGTERM)}
     try:
         ladder.play(client)
         return 0

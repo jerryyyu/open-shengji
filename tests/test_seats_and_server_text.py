@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -40,6 +41,7 @@ class Ladder:
         self.calls, self.fail, self.seated, self.table, self.over, self.names = [], {}, True, False, False, ["A", "B", "C", "D"]
         self.early = False    # whether the seat is from before this run
         self.queued = False   # what the server thinks
+        self.t = 0.0          # the SDK's clock: only its own waits move it
         outer = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -77,6 +79,9 @@ class Ladder:
         self.http = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         threading.Thread(target=self.http.serve_forever, args=(0.01,), daemon=True).start()
         self.url = f"http://127.0.0.1:{self.http.server_port}/api/ladder"
+
+    def sleep(self, seconds):
+        self.t += max(0.0, seconds)
 
     def reply(self, call, failing):
         if call == "POST /queue" and (self.seated or not failing):
@@ -123,9 +128,12 @@ def play_sdk(url, *more):
 def ladder(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("OPEN_SHENGJI_KEY", KEY)
-    monkeypatch.setattr("time.sleep", lambda _s: None)
-    monkeypatch.setitem(Client.__init__.__kwdefaults__, "sleep", lambda _s: None)
     server = Ladder()
+    # the SDK waits on a clock of its own; the model's threads and the sockets keep the real one
+    clock = SimpleNamespace(monotonic=lambda: server.t, sleep=server.sleep, time=time.time)
+    monkeypatch.setattr("open_shengji.loop.time", clock)
+    monkeypatch.setattr("open_shengji.client.time", clock)
+    monkeypatch.setitem(Client.__init__.__kwdefaults__, "sleep", server.sleep)
     yield server
     server.http.shutdown()
     server.http.server_close()
@@ -239,13 +247,72 @@ def test_a_place_in_the_queue_from_an_earlier_run_is_given_up(ladder, capfd, mon
     assert not ladder.queued and ladder.over is seated and NOTE not in capfd.readouterr().err
 
 
-def test_a_leave_told_to_wait_does_not_hold_up_the_seat(ladder, monkeypatch):
-    slept = []
-    monkeypatch.setattr("time.sleep", lambda s: slept.append(s) if "GET /games/g1/view" not in ladder.calls else None)
-    monkeypatch.setitem(Client.__init__.__kwdefaults__, "sleep", lambda s: slept.append(s))
+def test_a_leave_told_to_wait_does_not_hold_up_the_seat(ladder):
+    seen, real = [], ladder.reply
+    ladder.reply = lambda call, failing: seen.append((call, ladder.t)) or real(call, failing)
     ladder.fail = {"GET /games/active": (2, 2, FAILURES["500"]), "DELETE /queue": (1, 3, (429, {"error": {"code": "rate_limited"}}, {"Retry-After": "60"}))}
     play_example(ladder.url)
-    assert ladder.over and sum(slept) < 25
+    leaves = [t for call, t in seen if call == "DELETE /queue"]
+    assert ladder.over and next(t for call, t in seen if call.endswith("/view")) < 25
+    assert all(b - a >= 60 for a, b in zip(leaves[:4], leaves[1:4])), "and the leave still waits as long as it was told to"
+
+
+def test_a_join_told_to_wait_waits_and_the_looks_go_on(ladder):
+    seen, real = [], ladder.reply
+    ladder.reply = lambda call, failing: seen.append((call, ladder.t)) or real(call, failing)
+    ladder.seated = False
+    ladder.fail["POST /queue"] = (1, 1, (429, {"error": {"code": "rate_limited"}}, {"Retry-After": "60"}))
+    assert play_example(ladder.url) == 0 and ladder.over
+    first, second = (t for call, t in seen if call == "POST /queue")
+    assert second - first >= 60 and sum(first < t < second for call, t in seen if call == "GET /games/active") > 10
+
+
+@pytest.mark.parametrize("answer", [{"games": {}}, {"games": None}, {}, [], {"games": [None]}, {"games": [{"id": 1, "status": "active"}]}, {"games": [{"id": "g1"}]}])
+def test_an_odd_last_look_is_not_an_empty_one(ladder, answer):
+    ladder.queued, real = True, ladder.reply
+
+    def reply(call, failing):
+        if call == "DELETE /queue":
+            ladder.table = ladder.early = True
+        return real(call, failing)
+
+    ladder.reply = reply
+    ladder.fail["GET /games/active"] = (2, 2, (200, answer))
+    assert llm_bot.main(["--games", "1", "--tokens", "1", "--url", ladder.url], model=Fake()) == 0
+    assert ladder.over
+
+
+def test_a_stop_after_the_decision_to_join_still_prevents_it(ladder, monkeypatch):
+    real_run, real_why, client = llm_bot.run, llm_bot.LadderRun.why_stop, []
+
+    def why_stop(run):
+        why = real_why(run)
+        if not run.stopping:
+            run.stop(client[0])
+        return why
+
+    monkeypatch.setattr(llm_bot, "run", lambda c, *args, **kwargs: client.append(c) or real_run(c, *args, **kwargs))
+    monkeypatch.setattr(llm_bot.LadderRun, "why_stop", why_stop)
+    assert play_example(ladder.url) == 0
+    assert "POST /queue" not in ladder.calls and not ladder.queued
+
+
+@pytest.mark.parametrize("play", [play_example, play_sdk])
+def test_no_game_is_played_in_place_of_one_that_was_missed(ladder, capfd, caplog, play):
+    """The first game comes and goes while a look fails; the ladder would make another at the fourth look."""
+    real = ladder.reply
+
+    def reply(call, failing):
+        if call == "GET /games/active":
+            live = ladder.queued and ladder.calls.count(call) >= 4
+            return 200, {"games": [{"id": "g2", "status": "active", "seat": 0}] if live else []}
+        return real(call, failing)
+
+    ladder.reply, ladder.table = reply, False
+    ladder.fail["GET /games/active"] = (2, 2, FAILURES["500"])
+    play(ladder.url)
+    assert "GET /games/g2/view" not in ladder.calls and ladder.calls.count("POST /queue") == 1 and not ladder.queued
+    assert "may have come and gone" in caplog.text
 
 
 def test_a_closed_screen_does_not_stop_the_game(ladder, monkeypatch):
@@ -357,6 +424,7 @@ def test_a_key_with_a_line_break_is_refused_without_showing_it(ladder, capfd, mo
                                     (500, SAID.encode()), (200, {"content": SAID, "choices": SAID, "model": SAID, "usage": SAID}), None])
 def test_no_provider_text_is_repeated(ladder, capfd, caplog, monkeypatch, spec, answer):
     caplog.set_level(logging.DEBUG)
+    monkeypatch.setattr("time.sleep", lambda _s: None)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-fake-key")
     monkeypatch.setenv("OPENAI_API_KEY", "sk-fake-key")
     monkeypatch.setenv("ANTHROPIC_BASE_URL", ladder.url)

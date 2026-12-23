@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -480,11 +481,11 @@ def test_games_and_tokens_are_capped_between_games(ladder):
 
 
 def test_ctrl_c_finishes_the_game_and_a_second_one_quits(ladder):
-    run, said = ladder(Meter(10**6), during=lambda r: r.stop())
+    run, said = ladder(Meter(10**6), during=lambda r: r.stop(SimpleNamespace()))
     run.start()
     assert run.played == 1 and "you asked to stop" in said[-1]
     with pytest.raises(KeyboardInterrupt):
-        run.stop()
+        run.stop(SimpleNamespace())
 
 
 def test_a_model_that_stopped_working_gets_no_new_game(ladder):
@@ -660,7 +661,7 @@ def once(first, then):
 
 def test_a_game_whose_end_was_never_seen_still_counts(made_up, capfd):
     made_up.on |= {"GET /games/active": once((200, {"games": [{"id": "g1", "status": "active", "seat": 0}]}), (200, {"games": []})),
-                   "GET /games/g1/view": (500, {}), "POST /queue": once((200, {}), (401, {}))}
+                   "GET /games/g1/view": (500, {}), "POST /queue": once((200, {"queued": True}), (401, {}))}
     assert made_up.play() == 0
     assert made_up.calls.count("POST /queue") <= 1 and "1 of 1 games played" in capfd.readouterr().out
 
@@ -668,7 +669,7 @@ def test_a_game_whose_end_was_never_seen_still_counts(made_up, capfd):
 def test_a_long_outage_ends_the_run_without_another_join(made_up, capfd):
     """A game can have come and gone in that time, so the wait is not taken up again."""
     looks = iter([(200, {"games": []}), *[(500, {})] * 6])
-    made_up.on |= {"GET /games/active": lambda: next(looks, (200, {"games": []})), "POST /queue": once((200, {}), (401, {}))}
+    made_up.on |= {"GET /games/active": lambda: next(looks, (200, {"games": []})), "POST /queue": once((200, {"queued": True}), (401, {}))}
     assert made_up.play("--games", "3") == 1
     assert made_up.calls.count("POST /queue") == 1 and made_up.calls[-2:] == ["DELETE /queue", "GET /games/active"]
     assert "Not confirmed" not in capfd.readouterr().err
@@ -676,7 +677,7 @@ def test_a_long_outage_ends_the_run_without_another_join(made_up, capfd):
 
 def test_a_seat_found_after_a_broken_wait_is_played(made_up, capfd):
     active = iter([(200, {"games": []}), (500, {}), (200, {"games": [{"id": "g1", "status": "active", "seat": 0}]})])
-    made_up.on |= {"GET /games/active": lambda: next(active, (200, {"games": []})), "POST /queue": once((200, {}), (401, {})),
+    made_up.on |= {"GET /games/active": lambda: next(active, (200, {"games": []})), "POST /queue": once((200, {"queued": True}), (401, {})),
                    "GET /games/g1/view": (410, {"error": {"code": "game_over"}})}
     assert made_up.play() == 0
     assert "GET /games/g1/view" in made_up.calls and "1 of 1 games played" in capfd.readouterr().out
@@ -712,15 +713,15 @@ def test_a_game_that_was_already_over_does_not_count(made_up, capfd):
 
 def test_a_stop_as_the_bot_joins_is_followed_by_a_leave(made_up, monkeypatch):
     runs, real = [], LadderRun.play
-    monkeypatch.setattr(LadderRun, "play", lambda run, client: runs.append(run) or real(run, client))
-    made_up.on["POST /queue"] = lambda: runs[0].stop() or (200, {})
+    monkeypatch.setattr(LadderRun, "play", lambda run, client: runs.extend((run, client)) or real(run, client))
+    made_up.on["POST /queue"] = lambda: runs[0].stop(runs[1]) or (200, {"queued": True})
     assert made_up.play() == 0
     assert made_up.calls.count("POST /queue") == 1 and made_up.calls[-2:] == ["DELETE /queue", "GET /games/active"]
 
 
 def test_a_stop_before_the_first_look_joins_nothing(made_up, monkeypatch):
     real = LadderRun.play
-    monkeypatch.setattr(LadderRun, "play", lambda run, client: run.stop() or real(run, client))
+    monkeypatch.setattr(LadderRun, "play", lambda run, client: run.stop(client) or real(run, client))
     assert made_up.play() == 0
     assert "POST /queue" not in made_up.calls
 

@@ -214,7 +214,8 @@ ERROR_LABELS = frozenset("""invalid_request_error authentication_error billing_e
     rate_limit_exceeded model_not_found context_length_exceeded unsupported_parameter unsupported_value server_error""".split())
 
 
-def post_json(url: str, headers: dict[str, str], body: dict[str, Any], timeout_s: float) -> dict[str, Any]:
+def post_json(url: str, headers: dict[str, str], body: dict[str, Any], timeout_s: float, *,
+              free_529: bool = False) -> dict[str, Any]:
     """POST and return the JSON answer. A failure becomes a ``ModelError``
     with the status and the provider's error type, never its message, which
     can quote part of a key."""
@@ -234,8 +235,8 @@ def post_json(url: str, headers: dict[str, str], body: dict[str, Any], timeout_s
         except ValueError:
             wait = 1.0
         permanent = err.code in (301, 302, 303, 307, 308, 400, 401, 402, 403, 404) or kind == "insufficient_quota"
-        # A gateway's 5xx can follow work that was billed. 529 is Anthropic's "overloaded", sent before any.
-        free = err.code < 500 and err.code != 408 or err.code == 529
+        # a gateway's 5xx can follow work that was billed
+        free = err.code < 500 and err.code != 408 or err.code == 529 and free_529
         raise ModelError(f"HTTP {err.code} {kind}".strip(), permanent=permanent, free=free, retry_after=wait) from None
     except TimeoutError:
         raise ModelError("no answer in time") from None
@@ -283,7 +284,8 @@ class AnthropicModel:
             "messages": [{"role": "user", "content": table}]}
         if self.effort:
             body["output_config"] = {"effort": self.effort}
-        answer = post_json(self.url, {"x-api-key": self._secret or "", "anthropic-version": "2026-10-21"}, body, timeout_s)
+        answer = post_json(self.url, {"x-api-key": self._secret or "", "anthropic-version": "2026-10-21"}, body, timeout_s,
+                           free_529=self.capped)   # Anthropic's own "overloaded" comes before any work
         blocks = answer.get("content")
         text = "".join(str(b.get("text")) for b in blocks if isinstance(b, dict) and b.get("type") == "text") if isinstance(blocks, list) else ""
         usage = answer.get("usage")
@@ -864,13 +866,6 @@ class LadderClient(Client):
         self.games |= {g["id"] for g in listed if g["status"] not in ("finished", "failed")}
         return listed
 
-    def finished_games(self) -> set[str]:
-        """The ids on the bot's public page."""
-        try:
-            return {g["id"] for g in self.bot(self.me()["bot"]["id"])["games"]}
-        except (KeyError, TypeError):
-            raise LadderError(0, "network_error", "broken answer") from None
-
     # Joining and leaving take turns, so a leave is sent after any join under
     # way, and no join is sent once ``closing`` is set.
     def join_queue(self) -> dict[str, Any]:
@@ -980,40 +975,44 @@ class LadderRun:
             log.debug("progress line failed", exc_info=True)
         self.say(f"Model: {meter.line()}. This game: {used:,} tokens.")
 
+    def _live(self) -> list[str]:
+        return [g["id"] for g in self.client.active_games() if g["status"] not in ("finished", "failed")]
+
     def play(self) -> None:
         troubles = 0
-        earlier: set[str] | None = None   # games finished before this run
-        unsure = False                    # the last wait for a table broke off, so a game may have come and gone
+        known: set[str] | None = None   # the games seen before a wait for a table, until that wait is settled
         try:
             while True:
                 try:
-                    if earlier is None:
-                        earlier = self.client.finished_games()
-                    if unsure:
-                        self.client.leave_queue()   # from here on no new table can be made
-                    live = [g["id"] for g in self.client.active_games() if g["status"] not in ("finished", "failed")]
-                    if unsure and not live:
-                        self.client.games |= self.client.finished_games() - earlier
+                    live = self._live()
+                    if known is not None and not live:
+                        # the wait broke off: leave, so that no new table can be made, and look once more
+                        self.client.leave_queue()
+                        live = self._live()
                     for game_id in sorted(self.client.games - self.ended - set(live)):
                         self._ended({"game_id": game_id, "status": "finished", "decision": None})   # it ended out of sight
                     if live:
-                        # a seat from before a restart or a lost connection
-                        self._leave()
+                        # a seat from before a restart or a lost connection; its clock is running, so leave on the side
+                        threading.Thread(target=self._leave, daemon=True).start()
                         self._ended(play_game(self.client, live[0], self.bot, on_view=self._view))
+                        known = None
                         continue
-                    unsure = False
+                    if known == self.client.games:
+                        self.say("Done: the wait for a table broke off, and a game may have been missed. Run the command again to go on.")
+                        return
+                    known = None
                     why = self.why_stop()
                     if why is not None:
                         self.say(f"Done: {why}.")
                         return
                     # one game at a time, so the bot is out of the queue before each choice to go on
-                    unsure = True
+                    known = set(self.client.games)
                     run(self.client, self.bot, games=1, on_view=self._view, on_game_end=self._ended,
                         on_waiting=self.progress.waiting, on_position=self.progress.position)
-                    unsure = False
+                    known = None
                     troubles = 0
                 except Closing:
-                    continue
+                    known = None
                 except LadderError as err:
                     passing = err.code in ("network_error", "ladder_paused", "rate_limited") or err.status >= 500
                     troubles += 1

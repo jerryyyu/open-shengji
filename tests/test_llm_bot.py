@@ -456,9 +456,6 @@ class FakeClient:
         self.games |= set(self.live)
         return [{"id": g, "status": "active", "seat": 0} for g in self.live]
 
-    def finished_games(self):
-        return set()
-
     def leave_queue(self):
         self.left += 1
 
@@ -617,12 +614,22 @@ def test_a_provider_count_with_a_bad_part_is_no_count(provider, usage):
     assert llm_bot.make_model("anthropic:x").ask("R", "T", 5).tokens_in is None
 
 
-@pytest.mark.parametrize("status,free", [(400, True), (429, True), (529, True), (500, False), (502, False), (504, False)])
+@pytest.mark.parametrize("status,free", [(400, True), (429, True), (529, False), (500, False), (502, False), (504, False)])
 def test_only_a_plain_refusal_is_free(provider, status, free):
     provider.reply = (status, {}, {})
     with pytest.raises(ModelError) as err:
         llm_bot.make_model("anthropic:x").ask("R", "T", 5)
     assert err.value.free is free
+
+
+def test_an_overloaded_529_is_free_only_at_anthropic(provider, monkeypatch):
+    monkeypatch.setattr(llm_bot.AnthropicModel, "HOME", provider.url)
+    monkeypatch.setattr(llm_bot.OpenAIModel, "HOME", provider.url + "/v1")
+    provider.reply = (529, {}, {})
+    for spec, free in (("anthropic:x", True), ("openai:x", False)):
+        with pytest.raises(ModelError) as err:
+            llm_bot.make_model(spec).ask("R", "T", 5)
+        assert err.value.free is free
 
 
 def test_only_the_providers_own_apis_promise_a_firm_limit(monkeypatch, provider):
@@ -645,7 +652,7 @@ class Ladder:
         self.calls, self.on = [], {
             "GET /bots/me": (200, {"bot": {"id": "b1", "name": "Me"}, "queue": {"queued": True, "paused": False, "position": 1},
                                    "forfeit_cooldown_until": None, "games": []}),
-            "GET /bots/b1": (200, {"games": []}), "GET /games/active": (200, {"games": []}),
+            "GET /games/active": (200, {"games": []}),
             "POST /queue": (200, {"queued": True}), "DELETE /queue": (200, {"queued": False})}
         outer = self
 
@@ -700,13 +707,42 @@ def test_a_game_whose_end_was_never_seen_still_counts(made_up, capfd):
     assert made_up.calls.count("POST /queue") <= 1 and "1 of 1 games played" in capfd.readouterr().out
 
 
-def test_a_game_that_came_and_went_while_the_line_was_down_counts_too(made_up, capfd):
+def test_a_wait_that_broke_off_is_never_followed_by_another_join(made_up, capfd):
+    """A seat can have come and gone unseen, and nothing the ladder shows afterwards rules that out."""
     active = iter([(200, {"games": []}), (500, {})])
-    page = iter([(200, {"games": [{"id": "old"}]})])
+    made_up.on |= {"GET /games/active": lambda: next(active, (200, {"games": []})), "POST /queue": once((200, {}), (401, {}))}
+    assert made_up.play("--games", "3") == 0
+    assert made_up.calls.count("POST /queue") == 1 and "may have been missed" in capfd.readouterr().out
+
+
+def test_a_seat_found_after_a_broken_wait_is_played(made_up, capfd):
+    active = iter([(200, {"games": []}), (500, {}), (200, {"games": [{"id": "g1", "status": "active", "seat": 0}]})])
     made_up.on |= {"GET /games/active": lambda: next(active, (200, {"games": []})), "POST /queue": once((200, {}), (401, {})),
-                   "GET /bots/b1": lambda: next(page, (200, {"games": [{"id": "g9"}, {"id": "old"}]}))}
+                   "GET /games/g1/view": (410, {"error": {"code": "game_over"}})}
     assert made_up.play() == 0
-    assert made_up.calls.count("POST /queue") == 1 and "1 of 1 games played" in capfd.readouterr().out
+    assert "GET /games/g1/view" in made_up.calls and "1 of 1 games played" in capfd.readouterr().out
+
+
+@pytest.mark.parametrize("broken", ["GET /bots/me", "GET /bots/b1", "DELETE /queue"])
+def test_a_seat_is_played_even_if_other_requests_fail(made_up, broken):
+    made_up.on |= {"GET /games/active": once((200, {"games": [{"id": "g1", "status": "active", "seat": 0}]}), (200, {"games": []})),
+                   "GET /games/g1/view": (410, {"error": {"code": "game_over"}}), broken: (404, {})}
+    assert made_up.play() == 0
+    assert "GET /games/g1/view" in made_up.calls
+
+
+@pytest.mark.parametrize("status", [400, 401, 409, 500])
+def test_a_refused_registration_repeats_none_of_the_servers_words(made_up, status, capfd):
+    made_up.on["POST /bots"] = (status, {"error": {"code": "said_by_server", "message": "said by server", "reason": "said by server"}})
+    assert llm_bot.main(["--register", "Name", "--url", made_up.url]) == 1
+    out, err = capfd.readouterr()
+    assert "Registration refused" in err and "said" not in out + err
+
+
+def test_a_registration_shows_its_key_once(made_up, capfd):
+    made_up.on["POST /bots"] = (201, {"bot": {"id": "b9", "name": "Name"}, "api_key": "osj_new"})
+    assert llm_bot.main(["--register", "Name", "--url", made_up.url]) == 0
+    assert capfd.readouterr().out.count("osj_new") == 1
 
 
 def test_a_game_that_was_already_over_does_not_count(made_up, capfd):

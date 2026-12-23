@@ -129,7 +129,8 @@ def _explain(exc: Exception, args: argparse.Namespace) -> str:
         if isinstance(exc, ValueError):
             return (f"The server at {args.url} did not answer like a ladder API. "
                     f"Check --url or {URL_ENV}; it must end in {API_SUFFIX}.")
-        return f"Unexpected error: {type(exc).__name__}: {exc}. Run again with -v for details."
+        detail = "" if args.register else f": {exc}"
+        return f"Unexpected error: {type(exc).__name__}{detail}. Run again with -v for details."
     reason = exc.body.get("reason")
     if exc.code == "network_error":
         return f"Cannot reach {args.url} ({exc.message}). Check your network, and --url or {URL_ENV}."
@@ -138,7 +139,7 @@ def _explain(exc: Exception, args: argparse.Namespace) -> str:
         if args.register:
             return f"Registration is rate limited from this network; try again {wait}."
         return f"Rate limited by the ladder; try again {wait}."
-    if exc.status == 401:
+    if exc.status == 401 and not args.register:
         return (f"The ladder refused this key ({exc.message}). Check {KEY_ENV}, "
                 f"or register a bot with --register NAME --save-env.")
     if reason == "name_taken":
@@ -154,8 +155,10 @@ def _explain(exc: Exception, args: argparse.Namespace) -> str:
         return f"The ladder is not open on {site_url(args.url)} yet."
     if exc.status == 404 and exc.code == "http_error":
         return f"Nothing answered at {args.url}. Check --url or {URL_ENV}; it must end in {API_SUFFIX}."
-    if exc.status == 400 and args.register:
-        return f"Registration refused: {exc.message}."
+    if args.register:   # none of the server's own words
+        hint = (" A name has 3 to 32 letters, digits, spaces, '_', '.' or '-', and starts with a letter or digit; "
+                "a description has at most 280 characters.") if exc.status == 400 else ""
+        return f"Registration refused (HTTP {exc.status}).{hint}"
     return f"The ladder refused the request: {exc.status} {exc.code}: {exc.message}."
 
 

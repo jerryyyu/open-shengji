@@ -309,7 +309,7 @@ class Provider(http.server.ThreadingHTTPServer):
                 pass
 
         super().__init__(("127.0.0.1", 0), Handler)
-        threading.Thread(target=self.serve_forever, daemon=True).start()
+        threading.Thread(target=self.serve_forever, args=(0.01,), daemon=True).start()
 
     @property
     def url(self):
@@ -450,13 +450,13 @@ class FakeClient:
 
     def __init__(self, live=()):
         self.live, self.left, self.games = list(live), 0, set()
-        self.closing = self.leave_confirmed = False
+        self.closing = self.maybe_queued = False
 
     def active_games(self):
         self.games |= set(self.live)
         return [{"id": g, "status": "active", "seat": 0} for g in self.live]
 
-    def leave_queue(self):
+    def leave_queue(self, quick=False):
         self.left += 1
 
 
@@ -494,7 +494,7 @@ def ladder(monkeypatch):
 def test_games_and_tokens_are_capped_between_games(ladder):
     run, client, said = ladder(Meter(10_000))
     run.play()
-    assert run.played == 3 and client.left and "3 of 3 games" in said[-1]
+    assert run.played == 3 and "3 of 3 games" in said[-1]
     run, client, said = ladder(Meter(2500))
     run.play()
     assert run.played == 2 and "500 tokens left" in said[-1]
@@ -677,7 +677,7 @@ class Ladder:
                 pass
 
         self.http = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=self.http.serve_forever, daemon=True).start()
+        threading.Thread(target=self.http.serve_forever, args=(0.01,), daemon=True).start()
         self.url = f"http://127.0.0.1:{self.http.server_port}/api/ladder"
 
     def play(self, *args):
@@ -723,7 +723,7 @@ def test_a_seat_found_after_a_broken_wait_is_played(made_up, capfd):
     assert "GET /games/g1/view" in made_up.calls and "1 of 1 games played" in capfd.readouterr().out
 
 
-@pytest.mark.parametrize("broken", ["GET /bots/me", "GET /bots/b1", "DELETE /queue"])
+@pytest.mark.parametrize("broken", ["GET /bots/me", "GET /bots/b1"])
 def test_a_seat_is_played_even_if_other_requests_fail(made_up, broken):
     made_up.on |= {"GET /games/active": once((200, {"games": [{"id": "g1", "status": "active", "seat": 0}]}), (200, {"games": []})),
                    "GET /games/g1/view": (410, {"error": {"code": "game_over"}}), broken: (404, {})}
@@ -736,7 +736,7 @@ def test_a_refused_registration_repeats_none_of_the_servers_words(made_up, statu
     made_up.on["POST /bots"] = (status, {"error": {"code": "said_by_server", "message": "said by server", "reason": "said by server"}})
     assert llm_bot.main(["--register", "Name", "--url", made_up.url]) == 1
     out, err = capfd.readouterr()
-    assert "Registration refused" in err and "said" not in out + err
+    assert ("could not be confirmed" if status == 500 else "Registration refused") in err and "said" not in out + err
 
 
 def test_a_registration_shows_its_key_once(made_up, capfd):
@@ -826,4 +826,4 @@ def test_a_ladder_that_quotes_the_key_back_gets_it_nowhere(made_up, status, capf
 
 def test_log_lines_are_scrubbed():
     record = logging.LogRecord("x", logging.WARNING, "", 0, "seat %s", (LADDER_KEY,), None)
-    assert LADDER_KEY not in llm_bot.Scrubber(LADDER_KEY, None, "").format(record)
+    assert LADDER_KEY not in llm_bot.sdk_cli.Cleaner(LADDER_KEY, None, "").format(record)

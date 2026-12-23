@@ -54,6 +54,8 @@ ACTIVE_POLL_S = 2.5
 # and the longest wait between attempts to rejoin
 QUEUE_CHECK_S = 30.0
 REJOIN_MAX_S = 300.0
+# after the last wanted game: how often to try to leave the queue
+LEAVE_TRIES = 5
 # a rate-limited action stops waiting this long before its deadline
 SUBMIT_SLACK_S = 0.25
 OVER = ("finished", "failed")
@@ -151,7 +153,8 @@ def _submit(client: Client, view: View, action: Action, not_after: float | None 
                 if _skip(view, action):
                     return True
                 continue
-            if exc.code == "illegal_action" and exc.body.get("attempts_left", 0) > 0:
+            left = exc.body.get("attempts_left")
+            if exc.code == "illegal_action" and type(left) is int and left > 0:
                 log.warning("illegal action %s: %s; sending the fallback move", action, exc.message)
                 action = fallback(view)
                 continue
@@ -296,6 +299,20 @@ class _QueueWatch:
         return problem
 
 
+def _try_to_leave(client: Client) -> LadderError | None:
+    """Leave the queue in one short attempt; the failure, if it failed."""
+    try:
+        client.leave_queue(quick=True)
+    except LadderError as exc:
+        problem = exc
+    except ValueError:
+        problem = LadderError(0, "http_error", "no proper answer")
+    else:
+        return None
+    log.warning("could not leave the queue (%s)", problem.message)
+    return problem
+
+
 def run(client: Client, bot: Bot, *, games: int | None = None, poll_s: float = ACTIVE_POLL_S,
         on_game_end: Callable[[View], Any] | None = None,
         on_view: Callable[[View], None] | None = None,
@@ -304,7 +321,9 @@ def run(client: Client, bot: Bot, *, games: int | None = None, poll_s: float = A
     """Join the queue and play ``games`` games (forever when None).
 
     The bot leaves the queue as its last wanted game starts, so it is not
-    seated again (a seat left empty would be autoplayed and struck).
+    seated again (a seat left empty would be autoplayed and struck). A leave
+    that fails never holds up that game. It is tried again afterwards, and a
+    seat made in the meantime is played too.
     ``on_waiting`` is called each time the bot starts waiting for a table, and
     ``on_position`` with its place in line, from 1, whenever that changes.
     A bot the server dropped from the queue joins again. Calling
@@ -319,7 +338,12 @@ def run(client: Client, bot: Bot, *, games: int | None = None, poll_s: float = A
     thinker = Thinker(bot)
     played = 0
     try:
-        while games is None or played < games:
+        misses = 0
+        # after the last wanted game, stay until the bot is out of the queue, and look for a seat once more then
+        while games is None or played < games or not client.leave_confirmed:
+            if games is not None and played >= games:
+                problem = _try_to_leave(client)
+                misses = misses + 1 if problem is not None else 0
             left = client.leave_confirmed  # read first: a table made before the leave is then in the answer
             try:
                 active = client.active_games()
@@ -335,6 +359,12 @@ def run(client: Client, bot: Bot, *, games: int | None = None, poll_s: float = A
             if not live:
                 if left:
                     return
+                if misses:
+                    if misses >= LEAVE_TRIES:
+                        assert problem is not None
+                        raise problem
+                    time.sleep(poll_s)
+                    continue
                 queued = queue.queued()
                 if queued and not waiting and on_waiting is not None:
                     on_waiting()
@@ -347,8 +377,8 @@ def run(client: Client, bot: Bot, *, games: int | None = None, poll_s: float = A
             waiting = False
             for game in live:
                 played += 1
-                if games is not None and played >= games:
-                    client.leave_queue()
+                if games is not None and played >= games and not client.leave_confirmed:
+                    _try_to_leave(client)
                 log.info("playing game %s in seat %d", game["id"], game["seat"])
                 final = _play_game(client, game["id"], thinker, MARGIN_S, on_view)
                 if on_game_end is not None:

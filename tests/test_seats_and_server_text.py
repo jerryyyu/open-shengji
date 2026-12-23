@@ -1,0 +1,316 @@
+"""Two promises of the SDK's command line and the language-model example, tried at every request they make:
+
+- a seat the ladder gave the bot is played, or the bot says that one may be under way;
+- a refusal from a server reaches the screen and the log only in our own words, and shown data (names, ids) holds
+  neither the key nor control characters.
+"""
+
+from __future__ import annotations
+
+import http.server
+import json
+import logging
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT), str(ROOT / "examples")]
+
+import llm_bot  # noqa: E402
+from greedy_bot import GreedyBot  # noqa: E402
+from open_shengji import Client, cli, status  # noqa: E402
+
+KEY = "osj_fake_ladder_secret"
+SAID = "WORDS-FROM-THE-SERVER"
+NOTES = ("take the seat back", "may have been missed")
+PROFILE = {"bot": {"id": "b1", "name": "Me"}, "queue": {"queued": True, "paused": False, "position": 1},
+           "forfeit_cooldown_until": None, "games": []}
+
+
+class Ladder:
+    """One bot, one game: joining makes a table, and the game is over at its third view. ``fail`` maps a request to
+    (first, last, answer): those of its calls get the answer instead. An answer is (status, body[, headers]),
+    raw bytes to send as they are, or None to hang up. A failed join still makes the table when ``seated`` is set."""
+
+    def __init__(self):
+        self.calls, self.fail, self.seated, self.table, self.over, self.names = [], {}, True, False, False, ["A", "B", "C", "D"]
+        self.early = False    # whether the seat is from before this run
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def answer(self):
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                call = f"{self.command} {self.path.partition('?')[0].removeprefix('/api/ladder')}"
+                outer.calls.append(call)
+                first, last, bad = outer.fail.get(call, (0, 0, None))
+                failing = first <= outer.calls.count(call) <= last
+                reply = outer.reply(call, failing)
+                if failing:
+                    reply = bad
+                if reply is None:
+                    self.close_connection = True
+                    self.connection.shutdown(2)
+                    return
+                if isinstance(reply, bytes):
+                    self.wfile.write(reply)
+                    self.close_connection = True
+                    return
+                code, body, *headers = reply
+                data = body if isinstance(body, bytes) else json.dumps(body).encode()
+                self.send_response(code)
+                for k, v in (headers[0] if headers else {}).items():
+                    self.send_header(k, v)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            do_GET = do_POST = do_DELETE = answer
+
+            def log_message(self, *_args):
+                pass
+
+        self.http = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.http.serve_forever, args=(0.01,), daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.http.server_port}/api/ladder"
+
+    def reply(self, call, failing):
+        if call == "POST /queue" and (self.seated or not failing):
+            self.table = True
+        if call == "GET /games/active":
+            # the table shows up at the second look after joining
+            live = self.table and not self.over and (self.early or self.calls.count(call) > 1)
+            return 200, {"games": [{"id": "g1", "status": "active", "seat": 0}] if live else []}
+        if call == "GET /games/g1/view":
+            views = self.calls.count(call)
+            if views >= 3 and not failing:
+                self.over = True
+            decision = {"type": "play", "deadline_ms": 30000, "legal": {"kind": "lead", "actions": [["S3"]], "count": 1, "complete": True}}
+            return 200, {"game_id": "g1", "you": 0, "rev": views, "status": "finished" if self.over else "active", "phase": "play",
+                         "decision": decision if views == 2 else None, "seats": [{"name": n} for n in self.names],
+                         "match": {"round_no": 1, "levels": ["2", "2"], "games_won": [1, 0] if self.over else [0, 0]},
+                         "round": {"hand": ["S3"], "notice": None, "declarations": [], "trick": {"plays": []}, "tricks": [], "deal": {"final": True}}}
+        if call == "POST /bots":
+            return 201, {"bot": {"id": "b9", "name": "Me"}, "api_key": "osj_new"}
+        return {"GET /bots/me": (200, PROFILE), "GET /bots/b1": (200, {"standing": {}}), "POST /queue": (200, {"queued": True}),
+                "DELETE /queue": (200, {"queued": False}), "POST /games/g1/action": (200, {"ok": True})}.get(call, (404, {}))
+
+
+class Fake:
+    def ask(self, rules, table, timeout_s):
+        return llm_bot.Reply('{"cards": []}', 10, 10)
+
+
+def play_example(url, *more):
+    return llm_bot.main(["--games", "1", "--tokens", "9000000", "--url", url], model=Fake())
+
+
+def play_sdk(url, *more):
+    return cli.main(GreedyBot(), ["--games", "1", "--url", url, *more])
+
+
+@pytest.fixture
+def ladder(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("OPEN_SHENGJI_KEY", KEY)
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+    monkeypatch.setitem(Client.__init__.__kwdefaults__, "sleep", lambda _s: None)
+    server = Ladder()
+    yield server
+    server.http.shutdown()
+    server.http.server_close()
+
+
+ERROR = {"error": {"code": "not_found", "message": SAID}}
+FAILURES = {"404": (404, ERROR), "403": (403, ERROR), "500": (500, ERROR), "429": (429, {"error": {"code": "rate_limited"}}, {"Retry-After": "1"}),
+            "not json": (200, b"<html>"), "wrong json": (200, []), "hung up": None, "not http": b"HTTP/1.1 " + SAID.encode() + b"\r\n\r\n"}
+REQUESTS = ["GET /bots/me", "POST /queue", "DELETE /queue", "GET /games/active", "GET /games/g1/view", "POST /games/g1/action"]
+
+
+# ------------------------------------------------------------------ seats
+@pytest.mark.parametrize("play", [play_example, play_sdk])
+@pytest.mark.parametrize("failure", FAILURES)
+@pytest.mark.parametrize("request_,first,last", [(r, *when) for r in REQUESTS for when in ((1, 1), (2, 2), (1, 999), (2, 999), (3, 999))])
+def test_a_seat_is_played_or_reported(ladder, capfd, play, failure, request_, first, last):
+    ladder.fail[request_] = (first, last, FAILURES[failure])
+    play(ladder.url)
+    out, err = capfd.readouterr()
+    assert not ladder.table or ladder.over or any(note in out + err for note in NOTES), (ladder.calls, out, err)
+    assert ladder.calls.count("POST /queue") <= 8, "only one admission, with the client's own retries"
+    assert SAID not in out + err
+
+
+@pytest.mark.parametrize("play", [play_example, play_sdk])
+@pytest.mark.parametrize("failure", FAILURES)
+@pytest.mark.parametrize("request_", REQUESTS)
+@pytest.mark.parametrize("last", [1, 999])
+def test_a_seat_from_an_earlier_run_is_played_or_reported(ladder, capfd, play, failure, request_, last):
+    ladder.table = ladder.early = True
+    ladder.fail[request_] = (1, last, FAILURES[failure])
+    play(ladder.url)
+    out, err = capfd.readouterr()
+    assert ladder.over or any(note in out + err for note in NOTES), (ladder.calls, out, err)
+    if play is play_example and request_ in ("GET /bots/me", "POST /queue", "DELETE /queue"):
+        assert ladder.over, "it looks for a seat first, so none of these can cost it"
+
+
+@pytest.mark.parametrize("play", [play_example, play_sdk])
+@pytest.mark.parametrize("failure", [f for f in FAILURES if f != "wrong json"])   # any JSON with a 200 is a yes
+def test_failing_to_leave_the_queue_never_costs_the_seat(ladder, capfd, caplog, play, failure):
+    ladder.fail["DELETE /queue"] = (1, 999, FAILURES[failure])
+    assert play(ladder.url) == 1
+    assert ladder.over and ladder.calls.count("POST /queue") == 1
+    assert "take the seat back" in capfd.readouterr().err and (play is play_example or "could not leave the queue" in caplog.text)
+
+
+@pytest.mark.parametrize("play", [play_example, play_sdk])
+def test_a_slow_leave_holds_the_seat_up_for_a_few_seconds_only(ladder, play):
+    real, waited = ladder.reply, []
+
+    def reply(call, failing):
+        if call == "DELETE /queue" and not waited:
+            began = time.monotonic()
+            while "GET /games/g1/view" not in ladder.calls and time.monotonic() - began < 15:
+                threading.Event().wait(0.02)
+            waited.append(time.monotonic() - began)
+        return real(call, failing)
+
+    ladder.reply = reply
+    play(ladder.url)
+    assert ladder.over and waited[0] < 6
+
+
+@pytest.mark.parametrize("play", [play_example, play_sdk])
+def test_a_seat_made_before_a_late_leave_is_played_too(ladder, play):
+    """The first leave fails, and by the end of the game the ladder has made another table."""
+    real = ladder.reply
+
+    def reply(call, failing):
+        if call == "GET /games/active" and ladder.over and "GET /games/g2/view" not in ladder.calls:
+            return 200, {"games": [{"id": "g2", "status": "active", "seat": 0}]}
+        if call == "GET /games/g2/view":
+            return 410, {"error": {"code": "game_over"}}
+        return real(call, failing)
+
+    ladder.reply = reply
+    ladder.fail["DELETE /queue"] = (1, 1, FAILURES["500"])
+    play(ladder.url)
+    assert ladder.over and "GET /games/g2/view" in ladder.calls and ladder.calls.count("POST /queue") == 1
+
+
+def test_ctrl_c_in_a_game_says_how_to_take_the_seat_back(ladder, capfd, monkeypatch):
+    monkeypatch.setattr(cli.Progress, "view", lambda *_a: None)
+    monkeypatch.setattr(GreedyBot, "decide", lambda *_a: None)
+
+    def interrupted(*_args, **_kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("open_shengji.loop.Thinker.decide", interrupted)
+    assert play_sdk(ladder.url) == 130
+    assert "take the seat back" in capfd.readouterr().err
+
+
+def test_a_closed_screen_does_not_stop_the_game(ladder, monkeypatch):
+    def closed(*_args, **_kwargs):
+        raise BrokenPipeError
+
+    monkeypatch.setattr("builtins.print", closed)
+    play_example(ladder.url)
+    assert ladder.over
+
+
+# ------------------------------------------------------------------ server text
+CODES = ["network_error", "illegal_action", "ladder_paused", SAID, None]
+
+
+def said(code):
+    return {"error": {"code": code, "message": SAID, "reason": SAID, "rev": SAID, "attempts_left": SAID, "retry_after": SAID}}
+
+
+def register(url, *more):
+    return cli.main(GreedyBot(), ["--register", "Name", "--url", url, *more])
+
+
+def register_example(url, *more):
+    return llm_bot.main(["--register", "Name", "--url", url])
+
+
+def show_status(url, *more):
+    return status.main(["--url", url])
+
+
+@pytest.mark.parametrize("code", CODES)
+@pytest.mark.parametrize("http_status", [302, 400, 401, 409, 429, 500])
+@pytest.mark.parametrize("command,requests", [
+    (register, ["POST /bots"]), (register_example, ["POST /bots"]), (show_status, ["GET /bots/me"]), (play_sdk, REQUESTS), (play_example, REQUESTS)])
+def test_no_refusal_is_repeated(ladder, capfd, caplog, monkeypatch, tmp_path, command, requests, http_status, code):
+    caplog.set_level(logging.DEBUG, logger="open_shengji")
+    caplog.set_level(logging.DEBUG, logger="llm_bot")
+    for request in requests:
+        for verbose in ([], ["-v"]):
+            ladder.calls, ladder.table, ladder.over = [], False, False
+            ladder.fail = {request: (1, 3, (http_status, said(code), {"Retry-After": SAID if http_status == 409 else "nan" if code is None else "1"}))}
+            command(ladder.url, *verbose)
+            out, err = capfd.readouterr()
+            assert SAID not in out + err + caplog.text, (request, verbose, out, err)
+            assert KEY not in out + err + caplog.text
+
+
+@pytest.mark.parametrize("answer", [b"HTTP/1.1 " + SAID.encode() + b"\r\n\r\n", SAID.encode() + b"\r\n\r\n", (200, SAID.encode()), (200, SAID), (200, {SAID: SAID}),
+                                    (500, SAID.encode()), b"HTTP/1.1 500 " + SAID.encode() + b"\r\nContent-Length: 0\r\n\r\n"])
+@pytest.mark.parametrize("command,requests", [
+    (register, ["POST /bots"]), (register_example, ["POST /bots"]), (show_status, ["GET /bots/me"]), (play_sdk, REQUESTS), (play_example, REQUESTS)])
+def test_no_broken_answer_is_repeated(ladder, capfd, caplog, command, requests, answer):
+    for request in requests:
+        for verbose in ([], ["-v"]):
+            ladder.calls, ladder.table, ladder.over = [], False, False
+            ladder.fail = {request: (1, 9, answer)}
+            command(ladder.url, *verbose)
+            out, err = capfd.readouterr()
+            assert SAID not in out + err + caplog.text, (request, verbose, out, err)
+
+
+@pytest.mark.parametrize("play", [play_example, play_sdk])
+def test_shown_names_hold_no_key_and_no_control_characters(ladder, capfd, play):
+    ladder.names = ["A", f"\x1b[2J{KEY}\n", "C", "x" * 5000]
+    play(ladder.url)
+    out, err = capfd.readouterr()
+    assert "Seated in game g1" in out and KEY not in out + err and "\x1b" not in out + err
+    assert max(map(len, out.splitlines())) < 1000
+
+
+@pytest.mark.parametrize("code", [500, 502, 504, 0])
+def test_an_unclear_registration_says_so(ladder, capfd, code):
+    ladder.fail["POST /bots"] = (1, 1, (code, said("network_error")) if code else None)
+    assert register(ladder.url) == 1
+    assert "could not be confirmed" in capfd.readouterr().err
+
+
+def test_a_registration_still_shows_its_key_once(ladder, capfd):
+    assert register(ladder.url, "-v") == 0
+    assert capfd.readouterr().out.count("osj_new") == 1
+
+
+def test_a_key_with_a_line_break_is_refused_without_showing_it(ladder, capfd, monkeypatch):
+    monkeypatch.setenv("OPEN_SHENGJI_KEY", KEY + "\nX")
+    assert play_sdk(ladder.url, "-v") == 1
+    out, err = capfd.readouterr()
+    assert KEY not in out + err and not ladder.calls
+
+
+@pytest.mark.parametrize("spec", ["anthropic:x", "openai:x"])
+@pytest.mark.parametrize("answer", [b"HTTP/1.1 " + SAID.encode() + b"\r\n\r\n", (200, SAID.encode()), (200, SAID), (400, said(SAID)), (429, said("rate_limit_error")),
+                                    (500, SAID.encode()), (200, {"content": SAID, "choices": SAID, "model": SAID, "usage": SAID}), None])
+def test_no_provider_text_is_repeated(ladder, capfd, caplog, monkeypatch, spec, answer):
+    caplog.set_level(logging.DEBUG)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-fake-key")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-fake-key")
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", ladder.url)
+    monkeypatch.setenv("OPENAI_BASE_URL", ladder.url)
+    ladder.fail = {r: (1, 999, answer) for r in ("POST /v1/messages", "POST /chat/completions")}
+    assert llm_bot.main(["--model", spec, "--tokens", "200000", "--practice"]) == 0
+    out, err = capfd.readouterr()
+    assert SAID not in out + err + caplog.text and "sk-fake-key" not in out + err + caplog.text and "fallback" in out

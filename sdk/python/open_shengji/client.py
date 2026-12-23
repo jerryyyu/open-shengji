@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import logging
+import math
 import random
+import re
 import threading
 import time
 import urllib.error
@@ -38,6 +41,17 @@ NOTICE_WAIT_S = 5.0
 
 log = logging.getLogger("open_shengji")
 
+# The refusal codes of the spec. ``LadderError`` prints these and nothing else
+# a server sent, so an odd or hostile server cannot put its own text, or the
+# key it was sent, on the screen or in a log.
+CODES = frozenset("""bad_action bad_request unauthorized not_seated owner_required not_found forfeit_cooldown not_your_turn
+    stale_rev game_over body_too_large illegal_action rate_limited ladder_disabled ladder_paused""".split())
+# The engine's reasons for an illegal move (SPEC.md), with # for a number.
+ILLEGAL = frozenset(("You don't hold those cards.", "A lead must be a single suit (throws included).", "Must play exactly # card(s).",
+                     "You must follow suit.", "You must play all your cards of the led suit.", "You must play pairs from the led suit.",
+                     "You must follow with a tractor of # pairs.", "Declarations are closed.", "Not a valid (stronger) declaration.",
+                     "Nothing to pass on.", "Bury exactly # cards.", "Not your turn."))
+
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     """The API never redirects, and following one would send the key along,
@@ -60,13 +74,16 @@ def queue_status_of(profile: Mapping[str, Any]) -> dict[str, Any]:
     if until is not None and (type(until) is not int or until <= 0):
         raise ValueError("invalid forfeit_cooldown_until")
     return {"queued": queue["queued"], "paused": queue["paused"], "forfeit_cooldown_until": until,
-            "position": queue.get("position")}
+            "position": queue.get("position") if type(queue.get("position")) is int else None}
 
 
 class LadderError(Exception):
-    """A refusal from the server: ``status`` is the HTTP status and ``code``
-    the spec's error code. ``body`` holds the whole ``error`` object, so
-    extra fields such as ``attempts_left`` or ``reason`` are there."""
+    """A refusal from the server, or a failure to reach it (``status`` 0).
+    ``status`` is the HTTP status, ``code`` the spec's error code or
+    ``http_error``, and ``message`` a short text that is safe to print.
+    ``body`` is the whole ``error`` object as the server sent it, with its own
+    message and fields such as ``attempts_left`` and ``reason``: check it
+    before use, and don't print it."""
 
     def __init__(self, status: int, code: str, message: str, body: Mapping[str, Any] | None = None,
                  retry_after: float | None = None) -> None:
@@ -136,6 +153,8 @@ class Client:
         self.left_queue = False
         # whether the server has confirmed it: until then a table may still be made
         self.leave_confirmed = False
+        # whether a request to join was sent since the last confirmed leave
+        self.maybe_queued = False
         self._queue_lock = threading.Lock()
 
     # ------------------------------------------------------------ bots
@@ -170,13 +189,17 @@ class Client:
     # ------------------------------------------------------------ games
     def join_queue(self) -> dict[str, Any]:
         self.left_queue = self.leave_confirmed = False
+        self.maybe_queued = True
         return self._request("POST", "/queue", {})
 
-    def leave_queue(self) -> dict[str, Any]:
+    def leave_queue(self, *, quick: bool = False) -> dict[str, Any]:
+        """Leave the queue. ``quick`` tries once, for a few seconds at most:
+        for a bot that may have a seat to play meanwhile."""
         self.left_queue = True
         with self._queue_lock:  # sent after any rejoin under way, so the leave is the last word
-            answer = self._request("DELETE", "/queue")
+            answer = self._request("DELETE", "/queue", attempts=1 if quick else None, timeout_s=3.0 if quick else None)
             self.leave_confirmed = self.left_queue
+            self.maybe_queued = False
             return answer
 
     def rejoin_queue(self) -> bool:
@@ -185,6 +208,7 @@ class Client:
         with self._queue_lock:
             if self.left_queue:
                 return False
+            self.maybe_queued = True
             self._request("POST", "/queue", {}, attempts=1)
             return True
 
@@ -239,6 +263,8 @@ class Client:
         if auth:
             if not self.key:
                 raise ValueError("this route needs an API key: pass key= or call register() first")
+            if not re.fullmatch(r"[\x21-\x7e]+", self.key):
+                raise ValueError("the API key holds spaces or odd characters")
             headers["Authorization"] = f"Bearer {self.key}"
         attempt = 0
         wait = 0.0
@@ -270,10 +296,12 @@ class Client:
                 if max_sleep_s is not None and exc.status != 429:
                     retry_wait = min(retry_wait, max_sleep_s)
                 wait = retry_wait
-            except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+            except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException) as exc:
+                # an HTTPException can quote what the server sent
+                last = LadderError(0, "network_error", f"no proper answer: {type(exc).__name__}"
+                                   if isinstance(exc, http.client.HTTPException) else str(exc))
                 if not idempotent or attempt + 1 >= attempts:
-                    raise LadderError(0, "network_error", str(exc)) from exc
-                last = LadderError(0, "network_error", str(exc))
+                    raise last from None
                 wait = self.retry.backoff(attempt)
                 if max_sleep_s is not None:
                     wait = min(wait, max_sleep_s)
@@ -305,19 +333,22 @@ def _quote(part: str) -> str:
 
 
 def _error_from(err: urllib.error.HTTPError) -> LadderError:
-    retry_after: float | None = None
-    header = err.headers.get("Retry-After") if err.headers else None
-    if header:
-        try:
-            retry_after = max(0.0, float(header))
-        except ValueError:
-            retry_after = None
     try:
         payload = json.loads(err.read() or b"{}")
-    except ValueError:
+    except (ValueError, OSError, http.client.HTTPException, RecursionError):
         payload = {}
     error = payload.get("error") if isinstance(payload, dict) else None
     if not isinstance(error, dict):
-        error = {"code": "http_error", "message": str(err.reason)}
-    return LadderError(err.code, str(error.get("code", "http_error")), str(error.get("message", "")), error,
-                       retry_after)
+        error = {}
+    code, said = error.get("code"), error.get("message")
+    code = code if isinstance(code, str) and code in CODES else "http_error"
+    reason = said if isinstance(said, str) and re.sub(r"[0-9]{1,2}", "#", said) in ILLEGAL else code.replace("_", " ")
+    return LadderError(err.code, code, reason, error, _seconds(err.headers.get("Retry-After") if err.headers else None))
+
+
+def _seconds(header: str | None) -> float | None:
+    try:
+        seconds = float(header or "")
+    except ValueError:
+        return None
+    return max(0.0, seconds) if math.isfinite(seconds) else None

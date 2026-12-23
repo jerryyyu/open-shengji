@@ -5,8 +5,9 @@
 
 While it plays it prints the seating, one line per round and a summary with
 the replay link after each game; ``--quiet`` turns that off and ``-v`` adds
-the SDK's log. A refusal prints one line and exits 1 (``-v`` also prints the
-traceback).
+the SDK's log. A refusal prints one line in our own words and exits 1 (``-v``
+also prints where it failed). If playing fails, the line also says how to take
+a seat back.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ from __future__ import annotations
 import argparse
 import logging
 import os
+import re
 import sys
 import traceback
 from collections.abc import Callable
@@ -31,8 +33,29 @@ PAGE_ENV = "BOT_PAGE"
 ENV_FILE = ".env"
 
 
+SEAT_NOTE = "If a game is under way, it goes on without you: run the same command again soon to take the seat back."
+
+
 class Stop(Exception):
     """A problem the builder can fix; its message is the one line printed."""
+
+
+class Cleaner(logging.Formatter):
+    """Makes text that a server had a hand in fit to print: names and ids can
+    hold anything. Known keys and control characters come out, and very long
+    lines are cut."""
+
+    def __init__(self, *secrets: str | None) -> None:
+        super().__init__("%(asctime)s %(levelname)s %(message)s")
+        self.secrets = [s for s in secrets if s and len(s) >= 6]
+
+    def clean(self, text: str) -> str:
+        for secret in self.secrets:
+            text = text.replace(secret, "[key]")
+        return "\n".join("".join(c if c.isprintable() else "?" for c in line)[:900] for line in text.split("\n"))
+
+    def format(self, record: logging.LogRecord) -> str:
+        return self.clean(super().format(record))
 
 
 def _env_text(path: Path) -> str:
@@ -95,13 +118,16 @@ def main(bot: Bot, argv: list[str] | None = None) -> int:
     parser.add_argument("-q", "--quiet", action="store_true", help="print nothing while playing, except errors")
     parser.add_argument("-v", "--verbose", action="store_true", help="log every step, and show tracebacks")
     args = parser.parse_args(argv)
-    logging.basicConfig(level=logging.INFO if args.verbose else logging.WARNING,
-                        format="%(asctime)s %(levelname)s %(message)s")
+    key = (setting(KEY_ENV) or "").strip()
+    cleaner = Cleaner(key)
+    handler = logging.StreamHandler()
+    handler.setFormatter(cleaner)
+    logging.basicConfig(level=logging.INFO if args.verbose else logging.WARNING, handlers=[handler])
     if args.games is not None and args.games < 1:
         parser.error("--games must be at least 1")
     if args.save_env and not args.register:
         parser.error("--save-env goes with --register")
-    say: Callable[[str], Any] = (lambda _line: None) if args.quiet else (lambda line: print(line, flush=True))
+    say: Callable[[str], Any] = (lambda _line: None) if args.quiet else (lambda line: print(cleaner.clean(line).replace("\n", "?"), flush=True))
     try:
         try:
             site_url(args.url)
@@ -110,14 +136,16 @@ def main(bot: Bot, argv: list[str] | None = None) -> int:
                        f"(got {args.url}).") from None
         if args.register:
             return _register(args)
-        return _play(bot, args, setting(KEY_ENV), say)
+        return _play(bot, args, key, say)
     except KeyboardInterrupt:
-        print("Stopped.", file=sys.stderr)
+        print("Stopped." if args.register else f"Stopped. {SEAT_NOTE}", file=sys.stderr)
         return 130
     except Exception as exc:  # noqa: BLE001 - every failure becomes one line; -v shows the rest
-        if args.verbose:
-            traceback.print_exc()
-        print(_explain(exc, args), file=sys.stderr)
+        if args.verbose:   # where it failed and what kind of error; its text could quote a server
+            print("Traceback (most recent call last):\n" + "".join(traceback.format_tb(exc.__traceback__)) + type(exc).__name__, file=sys.stderr)
+        # a seat can be from this run or from an earlier one, so any failure to play mentions it
+        note = "" if args.register or isinstance(exc, Stop) else f" {SEAT_NOTE}"
+        print(_explain(exc, args) + note, file=sys.stderr)
         return 1
 
 
@@ -129,8 +157,7 @@ def _explain(exc: Exception, args: argparse.Namespace) -> str:
         if isinstance(exc, ValueError):
             return (f"The server at {args.url} did not answer like a ladder API. "
                     f"Check --url or {URL_ENV}; it must end in {API_SUFFIX}.")
-        detail = "" if args.register else f": {exc}"
-        return f"Unexpected error: {type(exc).__name__}{detail}. Run again with -v for details."
+        return f"Unexpected error: {type(exc).__name__}. Run again with -v for details."
     reason = exc.body.get("reason")
     if exc.code == "network_error":
         return f"Cannot reach {args.url} ({exc.message}). Check your network, and --url or {URL_ENV}."
@@ -147,7 +174,8 @@ def _explain(exc: Exception, args: argparse.Namespace) -> str:
     if reason == "name_not_allowed":
         return f'The name "{args.register}" is reserved or not allowed. Choose another name.'
     if exc.code == "forfeit_cooldown" or reason == "forfeit_cooldown":
-        wait = exc.body.get("retry_after", exc.retry_after)
+        wait = exc.body.get("retry_after")
+        wait = wait if type(wait) in (int, float) else exc.retry_after
         return f"Matchmaking is paused for this bot after repeated forfeits; try again {_wait_text(wait)}."
     if exc.code == "ladder_paused":
         return "The ladder is paused, so no new games start. Try again later."
@@ -182,18 +210,22 @@ def _register(args: argparse.Namespace) -> int:
     client = Client(base_url=args.url, retry=Retry(attempts=1))
     try:
         reg: Registration = client.register(args.register, args.description)
+        if not re.fullmatch(r"[\x21-\x7e]{1,200}", reg.api_key):
+            raise ValueError("not a key")
     except LadderError as exc:
-        if exc.code == "network_error":
-            raise Stop(f"Registration could not be confirmed ({exc.message}). Check whether "
+        if exc.status == 0 or exc.status >= 500 and exc.code == "http_error":
+            why = exc.message if exc.status == 0 else f"HTTP {exc.status}"
+            raise Stop(f"Registration could not be confirmed ({why}). Check whether "
                        f'"{args.register}" was registered before trying again.') from None
         raise
     page = bot_url(args.url, reg.bot_id)
-    print(f'Registered "{reg.name}" ({reg.bot_id}).')
+    clean = Cleaner().clean
+    print(clean(f'Registered "{reg.name}" ({reg.bot_id}).'))
     print(f"Key (shown once, keep it secret): {reg.api_key}")
     print(f"Bot page: {page}")
     script = Path(sys.argv[0]).name or "my_bot.py"
     if target is not None:
-        save_env(target, {KEY_ENV: reg.api_key, URL_ENV: args.url, PAGE_ENV: page})
+        save_env(target, {KEY_ENV: reg.api_key, URL_ENV: args.url, PAGE_ENV: page})   # ``page`` is percent-encoded
         print(f"Saved {KEY_ENV}, {URL_ENV} and {PAGE_ENV} to {target}.")
         print(f"Next: python {script}")
     else:

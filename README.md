@@ -95,7 +95,7 @@ python my_bot.py                                   # plays game after game until
   - when a game ends, the result, the number of rounds, how long it took and the replay link, then your placement progress or rank when the server reports it. If the final score was never seen (the game ended between two requests), the result is reported as unknown.
 
   `--quiet` prints none of this, and `-v` adds the SDK's log.
-- **Errors** print one line saying what to fix, and the CLI exits 1: a bad or missing key, an unreadable `.env`, a name that is taken or reserved, a base URL without `/api/ladder`, a paused ladder or a network failure. `-v` also prints the traceback.
+- **Errors** print one line saying what to fix, and the CLI exits 1: a bad or missing key, an unreadable `.env`, a name that is taken or reserved, a base URL without `/api/ladder`, a paused ladder or a network failure. `-v` also prints where it failed. Text from the server is never repeated in an error.
 
 A first rank needs 100 rated rounds with 2 different partners: about 2 hours of play for a bot that answers quickly (a round takes about a minute while a card is dealt every half second), usually several full games, and never one game (`--games 1`), since you keep one partner all game. Rounds count when a game ends. A provisional rating can appear sooner, and the rank appears at the next hourly rating update after you qualify. Ranks follow the low end of each rating, so a short lucky record does not outrank a long one. Leave it running, and follow it on the [standings](https://playshengji.com/ladder) or on its own page, `https://playshengji.com/ladder/bots/<bot id>`.
 

@@ -50,12 +50,14 @@ class World:
         self.shut: dict[str, float] = {}        # route -> when Retry-After ends
         self.last_look = self.last_good_look = -99.0
         self.answered = 0.0                     # when the last request was over
-        self.stopped = False
+        self.stopped = self.interrupted = False
         self.may_be_queued = True               # as far as the bot can know: an earlier run may have joined
         self.left = False                       # the bot knows it is out of the queue
         self.blind = False                      # a look failed since the bot joined, and none has worked since
         self.missed = 0                         # times a look then found no game: one may have come and gone
-        self.unseen: set[str] = set()           # games that ran since the last look that worked, and that the bot never viewed
+        self.known: set[str] = set()            # games that a look has shown to the bot
+        self.reported: set[str] = set()         # games whose end the bot has told its caller
+        self.unseen: set[str] = set()           # games that ran since the last look that worked, and that no look has shown
         self.lost = 0                           # times such a game was gone after a failed look. This is the truth, whatever
         self.failed_look = False                # the bot can know, so a wrong idea of that cannot hide it.
         self.told = 0                           # how often the bot said so
@@ -93,6 +95,7 @@ class World:
             self.stopped = self.client.left_queue = True
         elif event == "interrupt":
             self.log.append("        (Ctrl-C)")
+            self.interrupted = True
             raise KeyboardInterrupt
 
     def sleep(self, seconds: float) -> None:
@@ -100,7 +103,7 @@ class World:
 
     def again(self) -> bool:
         self.happen()
-        answer = not self.stopped and len(self.views) < self.budget
+        answer = not self.stopped and len(self.known) < self.budget
         self.happen()
         return answer
 
@@ -165,7 +168,7 @@ class World:
         over = self.views[game] == 2
         if over:
             self.live = None
-            if self.games is None and not self.decides and len(self.views) >= self.budget:
+            if self.games is None and not self.decides and len(self.known) >= self.budget:
                 self.log.append("        (stop)")   # nothing else ends such a run
                 self.stopped = self.client.left_queue = True
         return {"game_id": game, "status": "finished" if over else "active", "decision": None, "rev": self.views[game]}
@@ -195,9 +198,11 @@ class World:
         """What the bot can know after a look. ``answer`` is None if it did not work."""
         self.failed_look |= answer is None and not paused
         if answer is not None:
-            self.unseen -= self.views.keys()
-            self.lost += self.failed_look and not answer["games"] and bool(self.unseen)
-            self.unseen, self.failed_look = {self.live} - {None}, False
+            self.known |= {g["id"] for g in answer["games"]}
+            # a table made while this look was answered is not gone: the next look can still show it
+            gone = self.unseen - self.known - {self.live}
+            self.lost += self.failed_look and not answer["games"] and bool(gone)
+            self.unseen, self.failed_look = {self.live} - self.known - {None}, False
         if answer is None:
             self.blind |= self.may_be_queued and not paused
             return
@@ -205,7 +210,7 @@ class World:
         if not answer["games"]:
             self.missed += self.blind
             limited = self.games is not None or self.decides
-            if limited and (self.blind or self.may_be_queued and self.games is not None and len(self.views) >= self.games):
+            if limited and (self.blind or self.may_be_queued and self.games is not None and len(self.known) >= self.games):
                 self.done = True        # no other game may be played in place of one that was missed
                 self.must_leave = not self.left
         self.blind = False
@@ -223,6 +228,8 @@ class World:
             self.wrong("settled, although the last look failed")
         if self.told < max(self.missed, self.lost):
             self.wrong("a game may have been missed, and the bot did not say so")
+        if self.known - self.reported and not self.interrupted:
+            self.wrong(f"the bot never told how {sorted(self.known - self.reported)} ended")
 
 
 class _Body(io.BytesIO):
@@ -251,7 +258,8 @@ def play(plan: Plan = (), **setup: Any) -> World:
     heard = _Heard(world)
     loop.log.addHandler(heard)
     try:
-        run(world.client, SimpleNamespace(decide=None), games=world.games, again=world.again if world.decides else None)
+        run(world.client, SimpleNamespace(decide=None), games=world.games, again=world.again if world.decides else None,
+            on_game_end=lambda view: world.reported.add(view["game_id"]))
     except (LadderError, KeyboardInterrupt):
         pass
     finally:

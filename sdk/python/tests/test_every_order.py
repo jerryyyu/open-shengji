@@ -67,6 +67,12 @@ def test_orders_that_once_went_wrong(name, plan, setup):
     assert {p for p, _ in plan} <= set(range(world.point)), name
 
 
+def test_a_game_that_ends_between_the_look_and_the_view_is_reported_not_missed():
+    world = play(((8, "answer lost"), (16, "end"), (18, "malformed")))
+    assert world.known == world.reported == {"g1"} and world.lost == 0
+    assert world.told == world.missed == 1, "that is for the failed look before it, when no game was made yet"
+
+
 def test_a_game_missed_in_the_first_look_is_not_replaced():
     world = play(((0, "500"), (1, "seat"), (2, "end")), queued=True)
     calls = [line.split("  ")[-1] for line in world.log if "(" not in line]

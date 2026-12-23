@@ -320,8 +320,9 @@ class _Run:
     and raises with ``client.settled`` still False, so the caller can say so.
 
     If a look fails while the bot may be seated, and the next one finds no
-    seat, a game may have come and gone in between. It then counts as one of
-    the wanted games, so that none is played in its place."""
+    seat, a game may have come and gone in between. One place in the queue
+    can bring several games, so a bot that wants a limited number then leaves
+    the queue, instead of playing another game in place of the missed one."""
 
     def __init__(self, client: Client, thinker: Thinker, *, games: int | None, again: Callable[[], bool] | None, poll_s: float,
                  on_game_end: Callable[[View], Any] | None, on_view: Callable[[View], None] | None,
@@ -331,7 +332,6 @@ class _Run:
         self.queue = _QueueWatch(client)
         self.seen: set[str] = set()     # games this run was seated in
         self.ended: set[str] = set()
-        self.missed = 0                 # games that may have come and gone unseen
         self.joined = False             # it asked to join and has not asked to leave since
         self.may_be_seated = False      # it asked to join, and no look since a confirmed leave has cleared that up
         self.blind = False              # a look failed since then
@@ -343,8 +343,7 @@ class _Run:
         self.problem: LadderError | None = None   # why no further game is wanted, if something went wrong
 
     def wants_another(self) -> bool:
-        return (self.problem is None and not self.client.left_queue
-                and (self.games is None or len(self.seen) + self.missed < self.games)
+        return (self.problem is None and not self.client.left_queue and (self.games is None or len(self.seen) < self.games)
                 and (self.again is None or self.again()))
 
     def loop(self) -> None:
@@ -403,9 +402,10 @@ class _Run:
         if live and not fresh:
             raise LadderError(0, "http_error", "a finished game is still listed")
         if self.blind and not live:
-            self.missed += 1
-            log.warning("a game may have come and gone while the ladder could not be asked%s",
-                        "" if self.games is None else f"; it counts as one of the {self.games} wanted")
+            missed = LadderError(0, "http_error", "a game may have been missed while the ladder could not be asked")
+            log.warning(missed.message)
+            if self.problem is None and (self.games is not None or self.again is not None):
+                self.problem = missed
         self.blind = False
         if left:
             self.may_be_seated = False
@@ -421,7 +421,7 @@ class _Run:
     def play(self, game: dict[str, Any]) -> None:
         self.waiting = False
         self.seen.add(game["id"])
-        if not self.client.leave_confirmed and (self.again is not None or self.games is not None and len(self.seen) + self.missed >= self.games):
+        if not self.client.leave_confirmed and (self.again is not None or self.games is not None and len(self.seen) >= self.games):
             try:
                 self.leave()
             except (LadderError, ValueError):

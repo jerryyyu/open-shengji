@@ -886,9 +886,9 @@ class LadderRun:
             quietly(progress.game_over)(view)
             self.ended()
 
-        run(client, self.bot, games=self.games, again=lambda: self.why_stop() is None, on_view=quietly(progress.view), on_game_end=game_end,
+        run(client, self.bot, again=lambda: self.why_stop() is None, on_view=quietly(progress.view), on_game_end=game_end,
             on_waiting=quietly(progress.waiting), on_position=quietly(progress.position))
-        self.say(f"Done: {self.why_stop() or 'a game may have been missed, and it counts as played'}.")
+        self.say(f"Done: {self.why_stop()}.")
 
 
 def main(argv: list[str] | None = None, model: Model | None = None) -> int:

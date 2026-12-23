@@ -298,21 +298,26 @@ def test_a_stop_after_the_decision_to_join_still_prevents_it(ladder, monkeypatch
 
 
 @pytest.mark.parametrize("play", [play_example, play_sdk])
-def test_no_game_is_played_in_place_of_one_that_was_missed(ladder, capfd, caplog, play):
-    """The first game comes and goes while a look fails; the ladder would make another at the fourth look."""
-    real = ladder.reply
+def test_no_game_is_played_in_place_of_one_that_was_missed(ladder, capfd, play):
+    """The first game ends while a look fails. If the bot stayed in the queue, the fourth look would find another."""
+    real, made = ladder.reply, []
 
     def reply(call, failing):
-        if call == "GET /games/active":
-            live = ladder.queued and ladder.calls.count(call) >= 4
-            return 200, {"games": [{"id": "g2", "status": "active", "seat": 0}] if live else []}
+        if call == "POST /queue":
+            made.append("first")
+        if call == "GET /games/active" and failing:
+            ladder.table = False
+        if call == "GET /games/active" and ladder.calls.count(call) == 4 and ladder.queued:
+            made.append("in its place")
+            ladder.table = True
         return real(call, failing)
 
-    ladder.reply, ladder.table = reply, False
+    ladder.reply = reply
     ladder.fail["GET /games/active"] = (2, 2, FAILURES["500"])
-    play(ladder.url)
-    assert "GET /games/g2/view" not in ladder.calls and ladder.calls.count("POST /queue") == 1 and not ladder.queued
-    assert "may have come and gone" in caplog.text
+    assert play(ladder.url) == 1
+    assert made == ["first"] and not ladder.queued and ladder.calls[-2:] == ["DELETE /queue", "GET /games/active"]
+    err = capfd.readouterr().err
+    assert "may have been missed" in err and NOTE not in err
 
 
 def test_a_closed_screen_does_not_stop_the_game(ladder, monkeypatch):

@@ -56,6 +56,7 @@ class World:
         self.blind = False                      # a look failed since the bot joined, and none has worked since
         self.missed = 0                         # times a look then found no game: one may have come and gone
         self.told = 0                           # how often the bot said so
+        self.done = False                       # no further game is wanted
         self.must_leave = False
         self.idle_looks = 0
         if seated:
@@ -160,6 +161,9 @@ class World:
         over = self.views[game] == 2
         if over:
             self.live = None
+            if self.games is None and not self.decides and len(self.views) >= self.budget:
+                self.log.append("        (stop)")   # nothing else ends such a run
+                self.stopped = self.client.left_queue = True
         return {"game_id": game, "status": "finished" if over else "active", "decision": None, "rev": self.views[game]}
 
     # ---------------------------------------------------------------- the rules
@@ -169,7 +173,7 @@ class World:
         if call == JOIN:
             if self.stopped:
                 self.wrong("the bot joined after it was told to stop")
-            if self.must_leave:
+            if self.done:
                 self.wrong("the bot joined again with no game left to play")
         if call == LEAVE:
             self.must_leave = False
@@ -191,8 +195,10 @@ class World:
         self.last_good_look = self.last_look
         if not answer["games"]:
             self.missed += self.blind
-            if self.may_be_queued and not self.left and self.games is not None and len(self.views) + self.missed >= self.games:
-                self.must_leave = True
+            limited = self.games is not None or self.decides
+            if limited and (self.blind or self.may_be_queued and self.games is not None and len(self.views) >= self.games):
+                self.done = True        # no other game may be played in place of one that was missed
+                self.must_leave = not self.left
         self.blind = False
         if self.left:
             self.may_be_queued = False
@@ -224,7 +230,7 @@ class _Heard(logging.Handler):
         self.world = world
 
     def emit(self, record: logging.LogRecord) -> None:
-        self.world.told += "may have come and gone" in record.getMessage()
+        self.world.told += "may have been missed" in record.getMessage()
 
 
 def play(plan: Plan = (), **setup: Any) -> World:

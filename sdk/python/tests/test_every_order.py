@@ -16,7 +16,7 @@ from ladder_model import ANYWHERE, FAULTS, JOIN, LEAVE, LOOK, play, plans
 SETUPS = {
     "one game": {}, "two games": {"games": 2}, "decides after each game": {"games": 3, "decides": True},
     "decides against a second game": {"games": 3, "decides": True, "budget": 1},
-    "no set number of games": {"games": None, "decides": True, "budget": 2},
+    "plays until it is stopped": {"games": None, "budget": 2},
     "no game wanted, queued earlier": {"games": 1, "decides": True, "budget": 0, "queued": True},
     "seated earlier": {"seated": True}, "seated and queued earlier": {"seated": True, "queued": True, "games": 2}}
 

@@ -161,6 +161,8 @@ def _explain(exc: Exception, args: argparse.Namespace) -> str:
     reason = exc.body.get("reason")
     if exc.code == "network_error":
         return f"Cannot reach {args.url} ({exc.message}). Check your network, and --url or {URL_ENV}."
+    if exc.status == 0:
+        return f"Stopped: {exc.message}."
     if exc.status == 429:
         wait = _wait_text(exc.retry_after)
         if args.register:

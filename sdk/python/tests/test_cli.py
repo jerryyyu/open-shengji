@@ -165,7 +165,7 @@ def test_verbose_adds_the_traceback(monkeypatch, tmp_path, capsys):
     install(monkeypatch, tmp_path, lambda *_: err(401, "unauthorized"))
     assert cli.main(FixedBot({}), ["--games", "1", "-v"]) == 1
     err_text = capsys.readouterr().err
-    assert "Traceback" in err_text and err_text.strip().endswith("--register NAME --save-env.")
+    assert "Traceback" in err_text and "--register NAME --save-env." in err_text
 
 
 def test_bad_url_and_missing_key_fail_before_any_request(monkeypatch, tmp_path, capsys):

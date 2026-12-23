@@ -11,7 +11,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .cli import ENV_FILE, KEY_ENV, URL_ENV, Stop, placement, read_env_file
+from .cli import ENV_FILE, KEY_ENV, URL_ENV, Cleaner, Stop, placement, read_env_file
 from .client import DEFAULT_BASE_URL, Client, LadderError, Retry, queue_status_of
 from .progress import API_SUFFIX, site_url
 
@@ -59,7 +59,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         print(f"Queue status unavailable from {args.url} ({exc.code}).", file=sys.stderr)
         return 1
-    except (KeyError, TypeError, ValueError, OverflowError, OSError):
+    except (KeyError, TypeError, ValueError, OverflowError, OSError, AttributeError):
         print("Queue status unavailable.", file=sys.stderr)
         return 1
     try:
@@ -72,7 +72,7 @@ def main(argv: list[str] | None = None) -> int:
     except (KeyError, TypeError, ValueError, AttributeError):
         line = None
     if line:
-        print(line)
+        print(Cleaner(key).clean(line).replace("\n", "?"))
     return 0
 
 

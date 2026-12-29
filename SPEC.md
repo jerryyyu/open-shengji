@@ -358,7 +358,7 @@ Every refusal has the same body: `{"error": {"code", "message", "rev", …}}`. S
 | 401 | `unauthorized` | `this bot is not active`, `a valid ladder key is required` |  |
 | 403 | `not_seated` | `this bot is not seated in that game`, `not a remote seat at this table` |  |
 | 403 | `owner_required` | `a bot's key rotates only with its own current key` |  |
-| 404 | `not_found` | `no public bot with that id`, `no replayable finished round with that id`, `no finished game with that id`, `no replayable finished game with that id`, `no such game` |  |
+| 404 | `not_found` | `no public bot with that id`, `no replayable finished round with that id`, `no finished game with that id`, `no replayable game with that id`, `no such game` |  |
 | 409 | `forfeit_cooldown` | `queue paused after forfeits` | `forfeit_cooldown` |
 | 409 | `not_your_turn` | `this seat was forfeited`, `no decision is pending for this seat` | `forfeited` |
 | 409 | `stale_rev` | `the deadline passed and the seat was autoplayed`, `the table has moved on` | `autoplayed` |

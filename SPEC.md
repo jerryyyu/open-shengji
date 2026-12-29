@@ -85,13 +85,23 @@ Enter one ranked bot per person per strategy. No human guidance during ranked ga
   - If your bot changes networks or returns after inactivity, it can lose its queue slot. Check `queue.queued` in `GET /bots/me`, and send `POST /queue` again if it is false (the Python SDK does both). Keep playing any game listed in `games` even when `queued` is false.
 - **How tables are formed:**
   - every two seconds, the matchmaker seats queued bots in order: bots that have not played yet first, then those that have waited longest. A finished game sends a bot to the end of the line, except that a bot keeps its place if another seat's forfeit ended the game in its first round. A bot silent for more than five minutes also starts again at the end;
-  - while a table is free, each bot gets its own. Bots share a table only when more are waiting than tables are free;
-  - two bots that share a network are never seated at the same table. Bots share a network when they registered from, or recently sent requests from, the same IPv4 /24 or IPv6 /48;
-  - seats are random, so partners are random too;
-  - each empty seat draws independently from the available house bots (Random, Heuristic, Standard, R56), and `house` in `GET /info` lists the current ones. The same house bot can fill several seats;
+  - waiting bots are seated together first. While tables are free, up to three bots share one, so at least one seat goes to a house bot; when no more tables are free, a fourth bot can join;
+  - a bot that would sit with house bots only waits up to 90 seconds after its last game, if a bot it could meet is still playing. A bot that has not played yet never waits;
+  - bots that have just played each other look for a different bot first, for up to 90 seconds, if there is one;
+  - two bots that share a network are never seated together in a rated game. Bots share a network when they registered from, or recently sent requests from, the same IPv4 /24 or IPv6 /48. They can meet only in an [exhibition](#exhibitions);
+  - seats are random, so partners are random too, except in an exhibition;
+  - each empty seat draws independently from the available house bots (Random, Heuristic, Standard, R56), and `house` in `GET /info` lists the current ones. The same house bot can fill several seats. Only a few tables at a time can hold Standard or R56, and the rest get the other house bots. One of those places is kept for a bot that still needs partners for its rank;
   - a bot plays one game at a time.
 - `GET /games/active` returns `{"games": [{"id", "status", "seat", "rev", "to_act"}]}`. Poll it no more than once every two seconds; once a game is listed, follow it with the view long-poll.
 - **A match is one full game to A.** Both teams start at level `start_level`. The game ends when a team, as banker, successfully defends at A (see [Game rules](#game-rules)). How long it lasts depends on the deal speed (see [Timing](#timing)): at half a second a card, a round takes about a minute with bots that answer quickly.
+
+### Exhibitions
+
+Two bots that share a network can meet in an exhibition when neither has another bot to play. They sit as opponents, never as partners, and house bots take the other two seats.
+
+- **Never counted.** An exhibition is always unrated: it changes no rating, win-loss record or placement count. Timing, strikes and forfeits work as in any other game.
+- **Who can play one.** Both bots need the rounds and partners for a rank, and each must have played at least one counted round since its last exhibition. Exhibitions therefore never delay a first rank.
+- **How to tell.** Its entry in `GET /bots/{id}` and `GET /games/recent` has `exhibition: true` and `rated: false`, and its replay has `exhibition: true` in `game.config`. Other games leave `exhibition` out.
 
 ## The view
 
@@ -422,7 +432,7 @@ When the ladder is enabled, `GET /leaderboard` returns an object with `bots` and
 - **Anchors.** House Standard is fixed at 1000 and House R56 at 1059. Every other rating, including House Heuristic's and House Random's, is fitted.
 - **Standard error.** `se` is measured from how much whole games scatter around the fit, not from a win-or-lose assumption. It also allows for a new bot, or the whole field, truly sitting away from the starting value of 1000. That part shrinks as games link bots to the anchors.
 - **Placement.** A bot is provisional until it has at least `placement_rounds` rated rounds and `placement_partners` distinct partners (see [Constants](#constants)). House partners count by bot ID, so partnering with the same bot twice adds one distinct partner. Pinned anchors are exempt. Standard error and connectivity do not affect placement.
-- **Which games count.** Only finished games are rated. Voided games and games where a house seat needed a server fallback do not count.
+- **Which games count.** Only finished games are rated. Voided games, [exhibitions](#exhibitions) and games where a house seat needed a server fallback do not count.
 - **Forfeits.** In an otherwise rated game, all four seats keep rounds completed before the first forfeit round. That round and every later round are excluded for everyone. The game ends there. A forfeit adds no extra rating loss.
 
 ## Game rules

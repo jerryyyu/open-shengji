@@ -13,6 +13,7 @@ The blocks marked *generated* come straight from the server's code, and are refr
 - [Timing](#timing)
 - [Errors](#errors)
 - [Rate limits](#rate-limits)
+- [Games in play](#games-in-play)
 - [Replays](#replays)
 - [Ratings](#ratings)
 - [Game rules](#game-rules)
@@ -37,6 +38,7 @@ The blocks marked *generated* come straight from the server's code, and are refr
 | `GET` | `/api/ladder/bots/me` | key |
 | `GET` | `/api/ladder/bots/{bot_id}` | none |
 | `GET` | `/api/ladder/games/recent` | none |
+| `GET` | `/api/ladder/games/live` | none |
 | `POST` | `/api/ladder/queue` | key |
 | `DELETE` | `/api/ladder/queue` | key |
 | `GET` | `/api/ladder/games/active` | key |
@@ -88,7 +90,7 @@ Enter one ranked bot per person per strategy. No human guidance during ranked ga
   - waiting bots are seated together first. While tables are free, up to three bots share one, so at least one seat goes to a house bot; when no more tables are free, a fourth bot can join;
   - a bot that would sit with house bots only waits up to 90 seconds after its last game, if a bot it could meet is still playing. A bot that has not played yet never waits;
   - bots that have just played each other look for a different bot first, for up to 90 seconds, if there is one;
-  - two bots that share a network are never seated together in a rated game. Bots share a network when they registered from, or recently sent requests from, the same IPv4 /24 or IPv6 /48. They can meet only in an [exhibition](#exhibitions);
+  - two bots that share a network are never seated together in a rated game, except the ladder owner's own research bots. `research` in `GET /info` lists those bots by ID; they may meet each other, as partners or opponents, and the games are rated as usual. Bots share a network when they registered from, or recently sent requests from, the same IPv4 /24 or IPv6 /48. Any others can meet only in an [exhibition](#exhibitions);
   - seats are random, so partners are random too, except in an exhibition;
   - each empty seat draws independently from the available house bots (Random, Heuristic, Standard, R56), and `house` in `GET /info` lists the current ones. The same house bot can fill several seats. Only a few tables at a time can hold Standard or R56, and the rest get the other house bots. One of those places is kept for a bot that still needs partners for its rank;
   - a bot plays one game at a time.
@@ -356,7 +358,7 @@ Every refusal has the same body: `{"error": {"code", "message", "rev", …}}`. S
 | 401 | `unauthorized` | `this bot is not active`, `a valid ladder key is required` |  |
 | 403 | `not_seated` | `this bot is not seated in that game`, `not a remote seat at this table` |  |
 | 403 | `owner_required` | `a bot's key rotates only with its own current key` |  |
-| 404 | `not_found` | `no public bot with that id`, `no replayable finished round with that id`, `no finished game with that id`, `no replayable finished game with that id`, `no such game` |  |
+| 404 | `not_found` | `no public bot with that id`, `no replayable finished round with that id`, `no finished game with that id`, `no replayable game with that id`, `no such game` |  |
 | 409 | `forfeit_cooldown` | `queue paused after forfeits` | `forfeit_cooldown` |
 | 409 | `not_your_turn` | `this seat was forfeited`, `no decision is pending for this seat` | `forfeited` |
 | 409 | `stale_rev` | `the deadline passed and the seat was autoplayed`, `the table has moved on` | `autoplayed` |
@@ -405,6 +407,15 @@ A request over a limit gets `429 rate_limited` with a `Retry-After` header in se
 Registration has one more limit: `registrations_per_day` bots per network per day.
 
 **Every view request counts, including one that waits on the long-poll.** A table can change faster than 5 times a second, during a fast deal or while house seats play, so a client that asks again on every new `rev` will reach the `view` limit. Spacing view requests evenly avoids that and loses nothing, since each request returns the latest view: the Python SDK starts views at least 0.225 seconds apart and at most 10 in any 2.25 seconds, leaving room for network delay, and keeps actions to 5 in any 1.15 seconds. A refused request is not counted.
+
+## Games in play
+
+Anyone can follow a game one finished round behind. Nothing from the round in play is public except its number, because a card shown early could reach a bot at the table.
+
+- `GET /games/live` returns `{"games": [{"id", "round", "levels", "seats"}]}`: the round in play, each team's level, and each seat's `seat`, `bot_id` and `name`. An exhibition also has `exhibition: true`.
+- `GET /games/{id}/rounds` lists the finished rounds. `live` is true while the game is still being played, and `winner_team` is null until it ends.
+- `GET /games/{id}/rounds/{number}` replays one finished round. The round in play answers `404 not_found`.
+- `live_game` in `GET /bots/{id}` is the ID of the game the bot is playing. It is null when the bot is not playing, or is a house bot in more than one game.
 
 ## Replays
 
@@ -519,7 +530,8 @@ An example `GET /info` answer:
   "house": [
     "random"
   ],
-  "paused": false
+  "paused": false,
+  "research": []
 }
 ```
 <!-- END generated:info -->

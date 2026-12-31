@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import http.client
 import json
 import logging
@@ -15,10 +16,10 @@ import urllib.parse
 import urllib.request
 from collections import deque
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, field
+from typing import Any, TypedDict, cast
 
-from .types import Action, View
+from .types import Action, SeatView, as_object
 
 DEFAULT_BASE_URL = "https://playshengji.com/api/ladder"
 USER_AGENT = "open-shengji-python/0.1"
@@ -51,20 +52,29 @@ ILLEGAL = frozenset(("You don't hold those cards.", "A lead must be a single sui
                      "You must follow suit.", "You must play all your cards of the led suit.", "You must play pairs from the led suit.",
                      "You must follow with a tractor of # pairs.", "Declarations are closed.", "Not a valid (stronger) declaration.",
                      "Nothing to pass on.", "Bury exactly # cards.", "Not your turn."))
+# what a key may hold; anything else would break the header it is sent in
+KEY_TEXT = re.compile(r"[\x21-\x7e]+")
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
+class NoRedirect(urllib.request.HTTPRedirectHandler):
     """The API never redirects, and following one would send the key along,
     to any address. A redirect is reported as an HTTP error instead."""
 
-    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+    def redirect_request(self, *_args: object, **_kwargs: object) -> None:
         return None
 
 
-_open_url = urllib.request.build_opener(_NoRedirect).open
+open_url = urllib.request.build_opener(NoRedirect).open
 
 
-def queue_status_of(profile: Mapping[str, Any]) -> dict[str, Any]:
+class QueueStatus(TypedDict):
+    queued: bool
+    paused: bool
+    forfeit_cooldown_until: int | None
+    position: int | None
+
+
+def queue_status_of(profile: Mapping[str, Any]) -> QueueStatus:
     """The queue flags, place in line (or None) and cooldown expiry from a ``/bots/me`` body; ``KeyError``
     or ``ValueError`` when they are missing or malformed."""
     queue = profile["queue"]
@@ -73,8 +83,9 @@ def queue_status_of(profile: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError("invalid queue flags")
     if until is not None and (type(until) is not int or until <= 0):
         raise ValueError("invalid forfeit_cooldown_until")
+    position = queue.get("position")
     return {"queued": queue["queued"], "paused": queue["paused"], "forfeit_cooldown_until": until,
-            "position": queue.get("position") if type(queue.get("position")) is int else None}
+            "position": position if type(position) is int else None}
 
 
 class LadderError(Exception):
@@ -131,6 +142,43 @@ class Retry:
         return min(self.max_s, self.base_s * 2**attempt) * (0.5 + random.random() / 2)
 
 
+class _Window(deque[float]):
+    """When the latest requests started, for a rate limit: at most ``count`` start in any ``seconds``, each at least
+    ``gap_s`` after the last. ``max_backoff_s`` bounds the wait before a retry that the server did not ask for."""
+
+    def __init__(self, count: int = 0, seconds: float = 0.0, *, gap_s: float = 0.0, max_backoff_s: float = math.inf) -> None:
+        super().__init__(maxlen=count)
+        self.seconds, self.gap_s, self.max_backoff_s = seconds, gap_s, max_backoff_s
+
+    def wait(self) -> float:
+        if not self:
+            return 0.0
+        now = time.monotonic()
+        full = len(self) == self.maxlen
+        return max(0.0, self[-1] + self.gap_s - now, self[0] + self.seconds - now if full else 0.0)
+
+
+@dataclass(frozen=True)
+class _Call:
+    """One API request and how to send it. ``attempts`` and ``timeout_s`` default to the client's own."""
+
+    method: str
+    path: str
+    body: Mapping[str, object] | None = None
+    params: Mapping[str, str] | None = None
+    auth: bool = True
+    idempotent: bool = True
+    timeout_s: float | None = None
+    attempts: int | None = None
+    window: _Window = field(default_factory=_Window)
+    not_after: float = math.inf
+
+    def can_retry(self, exc: LadderError) -> bool:
+        if exc.code == "network_error":
+            return self.idempotent
+        return exc.code == "ladder_paused" or exc.status in (429, 502, 504)
+
+
 class Client:
     """One bot's connection to the ladder.
 
@@ -140,15 +188,15 @@ class Client:
 
     def __init__(self, key: str | None = None, *, base_url: str = DEFAULT_BASE_URL, retry: Retry | None = None,
                  timeout_s: float = 10.0, sleep: Callable[[float], None] = time.sleep,
-                 opener: Callable[..., Any] = _open_url) -> None:
+                 opener: Callable[..., Any] = open_url) -> None:
         self.key = key
         self.base_url = base_url.rstrip("/")
         self.retry = retry or Retry()
         self.timeout_s = timeout_s
         self._sleep = sleep
         self._open = opener
-        self._views: deque[float] = deque(maxlen=10)
-        self._actions: deque[float] = deque(maxlen=5)
+        self._views = _Window(10, VIEW_WINDOW_S, gap_s=VIEW_GAP_S, max_backoff_s=VIEW_MAX_SLEEP_S)
+        self._actions = _Window(5, ACTION_WINDOW_S)
         # when a 429's Retry-After ends, for each route that got one
         self._shut: dict[str, float] = {}
         # whether the caller's last word on the queue was to leave it
@@ -165,26 +213,26 @@ class Client:
         """Register a new bot and keep its key on this client. The key is
         shown only once: store it. Registration is not retried after a
         network error, since it could have gone through."""
-        body = self._request("POST", "/bots", {"name": name, "description": description}, auth=False,
-                             idempotent=False)
+        body = self._request(_Call("POST", "/bots", {"name": name, "description": description}, auth=False,
+                                   idempotent=False))
         self.key = body["api_key"]
         return Registration(bot_id=body["bot"]["id"], name=body["bot"]["name"], api_key=body["api_key"])
 
     def rotate_key(self, bot_id: str) -> str:
         """A new key for this bot; the old one stops working at once."""
-        body = self._request("POST", f"/bots/{bot_id}/rotate-key", {}, idempotent=False)
+        body = self._request(_Call("POST", f"/bots/{bot_id}/rotate-key", {}, idempotent=False))
         self.key = body["api_key"]
         return str(body["api_key"])
 
     def me(self, *, attempts: int | None = None) -> dict[str, Any]:
         """The bot's own record. ``attempts`` overrides the client's retry count."""
-        return self._request("GET", "/bots/me", attempts=attempts)
+        return self._request(_Call("GET", "/bots/me", attempts=attempts))
 
     def bot(self, bot_id: str) -> dict[str, Any]:
         """A bot's public page: its published ``standing`` and recent games."""
-        return self._request("GET", f"/bots/{_quote(bot_id)}", auth=False)
+        return self._request(_Call("GET", f"/bots/{_quote(bot_id)}", auth=False))
 
-    def queue_status(self) -> dict[str, Any]:
+    def queue_status(self) -> QueueStatus:
         """Return the queue flags, the bot's place in line from 1 (None while it is
         not waiting) and its cooldown expiry in Unix seconds."""
         return queue_status_of(self.me())
@@ -192,15 +240,16 @@ class Client:
     # ------------------------------------------------------------ games
     def join_queue(self) -> dict[str, Any]:
         self.left_queue = self.leave_confirmed = self.settled = False
-        return _confirmed(self._request("POST", "/queue", {}), queued=True)
+        return _confirmed(self._request(_Call("POST", "/queue", {})), queued=True)
 
     def leave_queue(self) -> dict[str, Any]:
         self.left_queue = True
-        return self._leave()
+        return self.send_leave()
 
-    def _leave(self, *, attempts: int | None = None, timeout_s: float | None = None) -> dict[str, Any]:
+    def send_leave(self, *, attempts: int | None = None, timeout_s: float | None = None) -> dict[str, Any]:
+        """Leave the queue without ending ``run``, which joins again if another game is wanted."""
         with self._queue_lock:  # sent after any rejoin under way, so the leave is the last word
-            answer = _confirmed(self._request("DELETE", "/queue", attempts=attempts, timeout_s=timeout_s), queued=False)
+            answer = _confirmed(self._request(_Call("DELETE", "/queue", attempts=attempts, timeout_s=timeout_s)), queued=False)
             self.leave_confirmed = True
             return answer
 
@@ -211,30 +260,27 @@ class Client:
             if self.left_queue:
                 return False
             self.leave_confirmed = self.settled = False
-            _confirmed(self._request("POST", "/queue", {}, attempts=1), queued=True)
+            _confirmed(self._request(_Call("POST", "/queue", {}, attempts=1)), queued=True)
             return True
 
     def active_games(self, *, attempts: int | None = None) -> list[dict[str, Any]]:
-        answer = self._request("GET", "/games/active", attempts=attempts)
-        games = answer.get("games") if isinstance(answer, dict) else None
+        games = as_object(self._request(_Call("GET", "/games/active", attempts=attempts))).get("games")
         # an answer that is not a proper list must not read as "no games"
-        if not isinstance(games, list) or not all(
-                isinstance(g, dict) and isinstance(g.get("id"), str) and isinstance(g.get("status"), str) for g in games):
+        listed = [as_object(game) for game in cast("list[object]", games if isinstance(games, list) else [None])]
+        if not all(isinstance(game.get(name), str) for game in listed for name in ("id", "status")):
             raise LadderError(0, "http_error", "no proper answer")
-        return games
+        return listed
 
-    def view(self, game_id: str, *, after_rev: int | None = None, wait_s: float = LONG_POLL_S) -> View:
+    def view(self, game_id: str, *, after_rev: int | None = None, wait_s: float = LONG_POLL_S) -> SeatView:
         """The seat view. With ``after_rev`` the server holds the request
         until ``rev`` passes it or ``wait_s`` runs out. The client paces
         view and action requests separately, across games and retries, to
         stay inside the server's limits."""
-        params: dict[str, str] = {}
-        timeout = self.timeout_s
-        if after_rev is not None:
-            params = {"after_rev": str(after_rev), "wait": f"{wait_s:g}"}
-            timeout = self.timeout_s + wait_s
-        return self._request("GET", f"/games/{_quote(game_id)}/view", params=params, timeout_s=timeout,
-                             window=(self._views, VIEW_WINDOW_S, VIEW_GAP_S), max_sleep_s=VIEW_MAX_SLEEP_S)
+        path = f"/games/{_quote(game_id)}/view"
+        if after_rev is None:
+            return self._request(_Call("GET", path, window=self._views))
+        return self._request(_Call("GET", path, params={"after_rev": str(after_rev), "wait": f"{wait_s:g}"},
+                                   timeout_s=self.timeout_s + wait_s, window=self._views))
 
     def act(self, game_id: str, rev: int, action: Action, *, not_after: float | None = None) -> dict[str, Any]:
         """Submit one action. Safe to retry: the server answers a repeated
@@ -243,112 +289,96 @@ class Client:
         needs no wait is always sent; one that would have to wait past
         ``not_after`` (for a rate limit, a backoff or the client's own
         pacing) is not sent, and ``OutOfTime`` is raised instead."""
-        return self._request("POST", f"/games/{_quote(game_id)}/action", {"rev": rev, "action": dict(action)},
-                             window=(self._actions, ACTION_WINDOW_S, 0.0), not_after=not_after)
+        return self._request(_Call("POST", f"/games/{_quote(game_id)}/action", {"rev": rev, "action": action},
+                                   window=self._actions, not_after=math.inf if not_after is None else not_after))
 
     # ------------------------------------------------------------ public
     def replay(self, game_id: str) -> dict[str, Any]:
-        return self._request("GET", f"/games/{_quote(game_id)}/replay", auth=False)
+        return self._request(_Call("GET", f"/games/{_quote(game_id)}/replay", auth=False))
 
     def info(self) -> dict[str, Any]:
-        return self._request("GET", "/info", auth=False)
+        return self._request(_Call("GET", "/info", auth=False))
 
     def leaderboard(self) -> dict[str, Any]:
-        return self._request("GET", "/leaderboard", auth=False)
+        return self._request(_Call("GET", "/leaderboard", auth=False))
 
     # ------------------------------------------------------------ transport
-    def _request(self, method: str, path: str, body: object = None, *, params: Mapping[str, str] | None = None,
-                 auth: bool = True, idempotent: bool = True, timeout_s: float | None = None,
-                 window: tuple[deque[float], float, float] | None = None, max_sleep_s: float | None = None,
-                 not_after: float | None = None, attempts: int | None = None) -> Any:
-        attempts = attempts or self.retry.attempts
-        if attempts == 1 and self.shut_for(method, path) > 0:   # no time to wait here, and too early to ask
-            raise LadderError(429, "rate_limited", "rate limited", retry_after=self.shut_for(method, path))
-        url = self.base_url + path + (f"?{urllib.parse.urlencode(params)}" if params else "")
-        headers = {"Accept": "application/json", "User-Agent": USER_AGENT}
-        data = None
-        if body is not None:
-            data = json.dumps(body).encode()
-            headers["Content-Type"] = "application/json"
-        if auth:
-            if not self.key:
-                raise ValueError("this route needs an API key: pass key= or call register() first")
-            if not re.fullmatch(r"[\x21-\x7e]+", self.key):
-                raise ValueError("the API key holds spaces or odd characters")
-            headers["Authorization"] = f"Bearer {self.key}"
+    def _request(self, call: _Call) -> Any:
+        attempts = call.attempts or self.retry.attempts
+        if attempts == 1 and self.shut_for(call.method, call.path) > 0:   # no time to wait here, and too early to ask
+            raise LadderError(429, "rate_limited", "rate limited", retry_after=self.shut_for(call.method, call.path))
         attempt = 0
         wait = 0.0
         last: LadderError | None = None
         while True:
+            request = self._build(call)
             # Record every attempt. Backoff and rate-limit waits overlap.
-            if window is not None:
-                starts, seconds, gap = window
-                if len(starts) == starts.maxlen:
-                    wait = max(wait, starts[0] + seconds - time.monotonic())
-                if starts and gap:
-                    wait = max(wait, starts[-1] + gap - time.monotonic())
-            if not_after is not None and wait > 0 and time.monotonic() + wait > not_after:
+            wait = max(wait, call.window.wait())
+            if wait > 0 and time.monotonic() + wait > call.not_after:
                 raise OutOfTime(last) from last
             if wait >= NOTICE_WAIT_S:
-                log.warning("%s %s: waiting %.0f s before retrying (attempt %d)", method, path, wait, attempt + 1)
+                log.warning("%s %s: waiting %.0f s before retrying (attempt %d)", call.method, call.path, wait, attempt + 1)
             if wait > 0:
                 self._sleep(wait)
-            if window is not None:
-                window[0].append(time.monotonic())
+            call.window.append(time.monotonic())
             try:
-                return self._once(method, url, data, headers, timeout_s or self.timeout_s)
+                return self._once(request, call.timeout_s or self.timeout_s)
             except LadderError as exc:
                 last = exc
                 if exc.status == 429 and exc.retry_after is not None:
-                    self._shut[f"{method} {path}"] = time.monotonic() + exc.retry_after
-                retry_wait = self._wait_for(exc, attempt) if attempt + 1 < attempts else None
-                if retry_wait is None:
+                    self._shut[f"{call.method} {call.path}"] = time.monotonic() + exc.retry_after
+                if attempt + 1 >= attempts or not call.can_retry(exc):
                     raise
-                # Retry-After is a floor: the server refuses an earlier attempt.
-                if max_sleep_s is not None and exc.status != 429:
-                    retry_wait = min(retry_wait, max_sleep_s)
-                wait = retry_wait
-            except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException) as exc:
-                # an HTTPException can quote what the server sent
-                last = LadderError(0, "network_error", f"no proper answer: {type(exc).__name__}"
-                                   if isinstance(exc, http.client.HTTPException) or not str(exc) else str(exc))
-                if not idempotent or attempt + 1 >= attempts:
-                    raise last from None
-                wait = self.retry.backoff(attempt)
-                if max_sleep_s is not None:
-                    wait = min(wait, max_sleep_s)
+                wait = self._retry_wait(exc, attempt, call.window.max_backoff_s)
             attempt += 1
 
     def shut_for(self, method: str, path: str) -> float:
         """Seconds until the server's ``Retry-After`` lets this route be asked again."""
         return max(0.0, self._shut.get(f"{method} {path}", 0.0) - time.monotonic())
 
-    def _wait_for(self, exc: LadderError, attempt: int) -> float | None:
-        """Seconds to wait before retrying ``exc``, or None when a retry cannot help."""
-        if exc.status == 429:
-            if exc.retry_after is None:
-                return self.retry.backoff(attempt)
-            # A little jitter, so bots refused together do not retry together.
-            return exc.retry_after + random.uniform(0, min(1.0, exc.retry_after / 4))
-        if exc.code == "ladder_paused" or exc.status in (502, 504):
+    def _retry_wait(self, exc: LadderError, attempt: int, max_backoff_s: float) -> float:
+        if exc.status != 429:
+            return min(self.retry.backoff(attempt), max_backoff_s)
+        if exc.retry_after is None:
             return self.retry.backoff(attempt)
-        return None
+        # Retry-After is a floor: the server refuses an earlier attempt.
+        # A little jitter, so bots refused together do not retry together.
+        return exc.retry_after + random.uniform(0, min(1.0, exc.retry_after / 4))
 
-    def _once(self, method: str, url: str, data: bytes | None, headers: dict[str, str], timeout_s: float) -> Any:
-        request = urllib.request.Request(url, data=data, headers=headers, method=method)
+    def _build(self, call: _Call) -> urllib.request.Request:
+        headers = {"Accept": "application/json", "User-Agent": USER_AGENT}
+        data = None
+        if call.body is not None:
+            data = json.dumps(call.body).encode()
+            headers["Content-Type"] = "application/json"
+        if call.auth:
+            if not self.key:
+                raise ValueError("this route needs an API key: pass key= or call register() first")
+            if not KEY_TEXT.fullmatch(self.key):
+                raise ValueError("the API key holds spaces or odd characters")
+            headers["Authorization"] = f"Bearer {self.key}"
+        query = f"?{urllib.parse.urlencode(call.params)}" if call.params else ""
+        return urllib.request.Request(self.base_url + call.path + query, data=data, headers=headers, method=call.method)
+
+    def _once(self, request: urllib.request.Request, timeout_s: float) -> Any:
         try:
             with self._open(request, timeout=timeout_s) as response:
                 raw = response.read()
         except urllib.error.HTTPError as err:
             raise _error_from(err) from None
+        except http.client.HTTPException as exc:   # its text can quote what the server sent
+            raise LadderError(0, "network_error", f"no proper answer: {type(exc).__name__}") from None
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+            raise LadderError(0, "network_error", str(exc) or f"no proper answer: {type(exc).__name__}") from None
         return json.loads(raw) if raw else {}
 
 
-def _confirmed(answer: Any, *, queued: bool) -> dict[str, Any]:
+def _confirmed(answer: object, *, queued: bool) -> dict[str, Any]:
     """The answer to a join or a leave, if it says that it worked."""
-    if not isinstance(answer, dict) or answer.get("queued") is not queued:
+    body = as_object(answer)
+    if body.get("queued") is not queued:
         raise LadderError(0, "http_error", "no proper answer")
-    return answer
+    return body
 
 
 def _quote(part: str) -> str:
@@ -356,16 +386,13 @@ def _quote(part: str) -> str:
 
 
 def _error_from(err: urllib.error.HTTPError) -> LadderError:
-    try:
-        payload = json.loads(err.read() or b"{}")
-    except (ValueError, OSError, http.client.HTTPException, RecursionError):
-        payload = {}
-    error = payload.get("error") if isinstance(payload, dict) else None
-    if not isinstance(error, dict):
-        error = {}
-    code, said = error.get("code"), error.get("message")
-    code = code if isinstance(code, str) and code in CODES else "http_error"
-    reason = said if isinstance(said, str) and re.sub(r"[0-9]{1,2}", "#", said) in ILLEGAL else code.replace("_", " ")
+    payload: object = None
+    with contextlib.suppress(ValueError, OSError, http.client.HTTPException, RecursionError):
+        payload = json.loads(err.read())
+    error = as_object(as_object(payload).get("error"))
+    code, said = str(error.get("code")), str(error.get("message"))
+    code = code if code in CODES else "http_error"
+    reason = said if re.sub(r"[0-9]{1,2}", "#", said) in ILLEGAL else code.replace("_", " ")
     return LadderError(err.code, code, reason, error, _seconds(err.headers.get("Retry-After") if err.headers else None))
 
 

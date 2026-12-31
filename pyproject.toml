@@ -1,0 +1,34 @@
+# Checks for the SDK, the examples and the runner: ``ruff check`` and ``pyright``.
+# engine/ is generated from the server and checked there; the tests are plain pytest code.
+[tool.ruff]
+target-version = "py310"
+line-length = 140
+extend-exclude = ["engine", "tests", "sdk/python/tests"]
+
+[tool.ruff.lint]
+preview = true
+explicit-preview-rules = true
+select = ["F", "E", "B", "BLE", "C4", "C90", "ANN", "ARG", "FBT", "PERF", "PL", "PLR1702", "RET", "RUF", "SIM", "UP"]
+ignore = [
+    "ANN401",   # JSON from a server is Any until it has been checked
+    "PERF203",  # a retry loop needs its try inside
+    "PLR0913",  # the public signatures take their options by keyword, and pyright checks every call
+    "PLR2004",  # HTTP statuses and card counts read better as numbers
+    "SIM905",   # long lists of codes are easier to read as one text
+]
+
+[tool.ruff.lint.per-file-ignores]
+"examples/llm_bot.py" = ["E501"]   # the prompt is long lines of prose
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
+[tool.ruff.lint.pylint]
+max-branches = 10
+max-nested-blocks = 3
+
+[tool.pyright]
+typeCheckingMode = "strict"
+pythonVersion = "3.10"
+include = ["sdk/python/open_shengji", "examples", "runner"]
+extraPaths = ["engine", "sdk/python", "examples"]

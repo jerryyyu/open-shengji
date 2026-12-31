@@ -195,29 +195,26 @@ def _explain_refusal(exc: LadderError, args: _Args) -> str:
     pause = pause if type(pause) in (int, float) else exc.retry_after
     name_rules = (" A name has 3 to 32 letters, digits, spaces, '_', '.' or '-', and starts with a letter or digit; "
                   "a description has at most 280 characters.") if exc.status == 400 else ""
-    # The first row that applies. None of them holds the server's own words.
-    rows = [
-        (exc.code == "network_error",
-         f"Cannot reach {args.url} ({exc.message}). Check your network, and --url or {URL_ENV}."),
-        (exc.status == 0, f"Stopped: {exc.message}."),
-        (exc.status == 429 and args.register,
-         f"Registration is rate limited from this network; try again {_wait_text(exc.retry_after)}."),
-        (exc.status == 429, f"Rate limited by the ladder; try again {_wait_text(exc.retry_after)}."),
-        (exc.status == 401 and not args.register,
-         f"The ladder refused this key ({exc.message}). Check {KEY_ENV}, or register a bot with --register NAME --save-env."),
-        (reason == "name_taken",
-         f'The name "{args.register}" is taken. Register under a new name, such as "{args.register} v2".'),
-        (reason == "name_not_allowed", f'The name "{args.register}" is reserved or not allowed. Choose another name.'),
-        ("forfeit_cooldown" in (exc.code, reason),
-         f"Matchmaking is paused for this bot after repeated forfeits; try again {_wait_text(pause)}."),
-        (exc.code == "ladder_paused", "The ladder is paused, so no new games start. Try again later."),
-        (exc.code == "ladder_disabled", f"The ladder is not open on {site_url(args.url)} yet."),
-        (exc.status == 404 and exc.code == "http_error",
-         f"Nothing answered at {args.url}. Check --url or {URL_ENV}; it must end in {API_SUFFIX}."),
-        (args.register, f"Registration refused (HTTP {exc.status}).{name_rules}"),
-    ]
-    return next((text for applies, text in rows if applies),
-                f"The ladder refused the request: {exc.status} {exc.code}: {exc.message}.")
+    name, check_it = args.register, f"--url or {URL_ENV}"
+    # The first that applies. None of them holds the server's own words.
+    texts = {
+        f"Cannot reach {args.url} ({exc.message}). Check your network, and {check_it}.": exc.code == "network_error",
+        f"Stopped: {exc.message}.": exc.status == 0,
+        f"Registration is rate limited from this network; try again {_wait_text(exc.retry_after)}.": exc.status == 429 and name,
+        f"Rate limited by the ladder; try again {_wait_text(exc.retry_after)}.": exc.status == 429,
+        f"The ladder refused this key ({exc.message}). Check {KEY_ENV}, "
+        "or register a bot with --register NAME --save-env.": exc.status == 401 and not name,
+        f'The name "{name}" is taken. Register under a new name, such as "{name} v2".': reason == "name_taken",
+        f'The name "{name}" is reserved or not allowed. Choose another name.': reason == "name_not_allowed",
+        f"Matchmaking is paused for this bot after repeated forfeits; try again {_wait_text(pause)}.":
+            "forfeit_cooldown" in (exc.code, reason),
+        "The ladder is paused, so no new games start. Try again later.": exc.code == "ladder_paused",
+        f"The ladder is not open on {site_url(args.url)} yet.": exc.code == "ladder_disabled",
+        f"Nothing answered at {args.url}. Check {check_it}; it must end in {API_SUFFIX}.": exc.status == 404 and exc.code == "http_error",
+        f"Registration refused (HTTP {exc.status}).{name_rules}": name,
+        f"The ladder refused the request: {exc.status} {exc.code}: {exc.message}.": True,
+    }
+    return next(text for text, applies in texts.items() if applies)
 
 
 def _wait_text(seconds: float | None) -> str:

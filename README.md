@@ -213,6 +213,7 @@ We may remove bots and void results for breaking these rules.
 ```sh
 python3.12 -m venv .venv && . .venv/bin/activate && python -m pip install -U pip && pip install pytest -e engine -e sdk/python
 python -m pytest engine/tests sdk/python/tests tests
+pip install ruff pyright && ruff check && pyright   # strict; the settings are in pyproject.toml
 ```
 
 ## License

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import http.client
 import json
 import logging
@@ -243,9 +244,10 @@ class Client:
 
     def leave_queue(self) -> dict[str, Any]:
         self.left_queue = True
-        return self._leave()
+        return self.send_leave()
 
-    def _leave(self, *, attempts: int | None = None, timeout_s: float | None = None) -> dict[str, Any]:
+    def send_leave(self, *, attempts: int | None = None, timeout_s: float | None = None) -> dict[str, Any]:
+        """Leave the queue without ending ``run``, which joins again if another game is wanted."""
         with self._queue_lock:  # sent after any rejoin under way, so the leave is the last word
             answer = _confirmed(self._request(_Call("DELETE", "/queue", attempts=attempts, timeout_s=timeout_s)), queued=False)
             self.leave_confirmed = True
@@ -263,9 +265,9 @@ class Client:
 
     def active_games(self, *, attempts: int | None = None) -> list[dict[str, Any]]:
         games = as_object(self._request(_Call("GET", "/games/active", attempts=attempts))).get("games")
-        listed = [as_object(game) for game in cast("list[object]", games)] if isinstance(games, list) else [{}]
         # an answer that is not a proper list must not read as "no games"
-        if not all(isinstance(game.get(field), str) for game in listed for field in ("id", "status")):
+        listed = [as_object(game) for game in cast("list[object]", games if isinstance(games, list) else [None])]
+        if not all(isinstance(game.get(name), str) for game in listed for name in ("id", "status")):
             raise LadderError(0, "http_error", "no proper answer")
         return listed
 
@@ -384,10 +386,9 @@ def _quote(part: str) -> str:
 
 
 def _error_from(err: urllib.error.HTTPError) -> LadderError:
-    try:
-        payload = json.loads(err.read() or b"{}")
-    except (ValueError, OSError, http.client.HTTPException, RecursionError):
-        payload = {}
+    payload: object = None
+    with contextlib.suppress(ValueError, OSError, http.client.HTTPException, RecursionError):
+        payload = json.loads(err.read())
     error = as_object(as_object(payload).get("error"))
     code, said = str(error.get("code")), str(error.get("message"))
     code = code if code in CODES else "http_error"

@@ -120,7 +120,7 @@ class Thinker:
             raise
         except concurrent.futures.TimeoutError:
             raise _NoAnswer(f"no answer within {budget_s:.1f} s") from None
-        except Exception as exc:  # noqa: BLE001 - any bot failure falls back rather than striking the seat
+        except Exception as exc:
             log.exception("bot raised")
             raise _NoAnswer(f"the bot raised {type(exc).__name__}") from None
 
@@ -138,6 +138,8 @@ def _submit(client: Client, view: View, action: Action, not_after: float | None 
     False when the game is paused and the action may not have been taken."""
     game_id, rev = view["game_id"], view["rev"]
     for _ in range(3):
+        if _skip(view, action):
+            return True
         try:
             result = client.act(game_id, rev, action, not_after=not_after)
         except LadderError as exc:
@@ -150,8 +152,6 @@ def _submit(client: Client, view: View, action: Action, not_after: float | None 
             if _worth_a_fallback(exc, view, action):
                 log.warning("action %s refused at rev %d: %s; using the fallback move", action, rev, exc.message)
                 action = fallback(view)
-                if _skip(view, action):
-                    return True
                 continue
             if exc.code not in ("stale_rev", "not_your_turn", "illegal_action", "game_over"):
                 raise
@@ -238,7 +238,7 @@ class _Seat:
         else:
             budget_s, not_after = deadline_ms / 1000 - self.margin_s, arrived + deadline_ms / 1000 - SUBMIT_SLACK_S
         action = self.thinker.decide(view, budget_s)
-        if _skip(view, action) or _submit(self.client, view, action, not_after):
+        if _submit(self.client, view, action, not_after):
             return None
         return f"action at rev {view['rev']} refused while paused"
 
@@ -358,8 +358,10 @@ class _Run:
         while not self.client.settled:
             try:
                 self.turn()
+            except LadderError as exc:
+                self.failed(exc)
             except Exception as exc:  # noqa: BLE001 - whatever failed, a seat's clock may be running
-                self.failed(exc if isinstance(exc, LadderError) else LadderError(0, "http_error", f"no proper answer: {type(exc).__name__}"))
+                self.failed(LadderError(0, "http_error", f"no proper answer: {type(exc).__name__}"))
         if self.problem is not None:
             raise self.problem
 
@@ -380,7 +382,7 @@ class _Run:
         log.warning("%s; looking for a seat again", error.message)
         self.failures[self.step] += 1
         tries = self.failures[self.step]
-        if tries >= TRIES or self.step == "join" and refused and not paused and error.status != 429:
+        if tries >= TRIES or (self.step == "join" and refused and not paused and error.status != 429):
             if self.problem is not None:
                 raise self.problem from None
             self.problem = error
@@ -455,7 +457,7 @@ class _Run:
     def leave(self) -> None:
         self.step = "leave"
         self.joined = False
-        self.client._leave(attempts=1, timeout_s=LEAVE_TIMEOUT_S)
+        self.client.send_leave(attempts=1, timeout_s=LEAVE_TIMEOUT_S)
         self.done()
 
     def wait_for_table(self) -> None:
@@ -484,11 +486,11 @@ class _Run:
             self.leave()
             if self.client.shut_for("GET", "/games/active") < self.poll_s:   # nobody waits a minute after Ctrl-C
                 self.client.settled = not self.look() and not self.blind
-        except Exception:  # noqa: BLE001 - the caller reports a run that is not settled
+        except Exception:
             log.debug("could not leave after an interrupt", exc_info=True)
 
 
-def run(client: Client, bot: Bot, *,  # noqa: PLR0913 - the public signature
+def run(client: Client, bot: Bot, *,
         games: int | None = None, again: Callable[[], bool] | None = None, poll_s: float = ACTIVE_POLL_S,
         on_game_end: Callable[[LastView], object] | None = None,
         on_view: Callable[[LastView], object] | None = None,

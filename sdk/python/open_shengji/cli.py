@@ -166,7 +166,8 @@ def main(bot: Bot, argv: list[str] | None = None) -> int:
         return 130
     except Exception as exc:  # noqa: BLE001 - every failure becomes one line; -v shows the rest
         if args.verbose:   # where it failed and what kind of error; its text could quote a server
-            print("Traceback (most recent call last):\n" + "".join(traceback.format_tb(exc.__traceback__)) + type(exc).__name__, file=sys.stderr)
+            frames = "".join(traceback.format_tb(exc.__traceback__))
+            print(f"Traceback (most recent call last):\n{frames}{type(exc).__name__}", file=sys.stderr)
         print(_explain(exc, args) + args.seat_note, file=sys.stderr)
         return 1
 
@@ -241,7 +242,7 @@ def _register(args: _Args) -> int:
     try:
         reg = client.register(name, args.description)
     except LadderError as exc:
-        if exc.status == 0 or exc.status >= 500 and exc.code == "http_error":
+        if exc.status == 0 or (exc.status >= 500 and exc.code == "http_error"):
             why = exc.message if exc.status == 0 else f"HTTP {exc.status}"
             raise Stop(f"Registration could not be confirmed ({why}). Check whether "
                        f'"{name}" was registered before trying again.') from None
@@ -297,22 +298,21 @@ def guarded(fn: Callable[..., object]) -> Callable[..., None]:
     def call(*args: object) -> None:
         try:
             fn(*args)
-        except Exception:  # noqa: BLE001 - progress lines are optional; the seat's clock is not
+        except Exception:
             logging.getLogger("open_shengji").debug("progress line failed", exc_info=True)
     return call
 
 
 def placement(me: dict[str, Any]) -> str | None:
     """The rank, or the progress towards one, when ``/bots/me`` reports it."""
-    rating = (me.get("standing") or {}).get("rating")
+    rating = as_object(me.get("standing")).get("rating")
     rated = f"rating {rating:.0f}." if isinstance(rating, (int, float)) else ""
     if me.get("rank") is not None:
         return f"Rank #{me['rank']}" + (f", {rated}" if rated else ".")
-    needed = me.get("placement_needed")
-    if not isinstance(needed, dict):
+    if not isinstance(me.get("placement_needed"), dict):
         return None
-    left = as_object(needed)
-    target = me.get("placement_target") or {}
+    left = as_object(me["placement_needed"])
+    target = as_object(me.get("placement_target"))
     parts = [_have(me[unit], target.get(unit), left.get(unit), unit) for unit in ("rounds", "partners") if me.get(unit) is not None]
     done = not left.get("rounds") and not left.get("partners")
     return ("Placement: " + ", ".join(parts) + ("; ranked at the next rating update." if done else ".")

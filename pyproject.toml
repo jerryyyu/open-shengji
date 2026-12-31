@@ -17,6 +17,9 @@ ignore = [
     "SIM905",   # long lists of codes are easier to read as one text
 ]
 
+[tool.ruff.lint.per-file-ignores]
+"examples/llm_bot.py" = ["E501"]   # the prompt is long lines of prose
+
 [tool.ruff.lint.mccabe]
 max-complexity = 10
 

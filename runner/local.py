@@ -124,7 +124,8 @@ class LocalTable:
     """One game for four bots; it supplies what ``seat_view`` reads."""
 
     def __init__(self, bots: list[Bot], names: list[str], *, seed: int, game_no: int, start_level: str,
-                 deadline_s: float, slow_deadline_s: float | None = None) -> None:
+                 deadline_s: float, slow_deadline_s: float | None = None,
+                 record: list[dict[str, Any]] | None = None) -> None:
         self.game_id = f"g_local{game_no}"
         self.rev = 0
         self.status = "active"
@@ -137,7 +138,7 @@ class LocalTable:
         # the deadline that slow decisions are counted against
         self.slow_deadline_s = deadline_s if slow_deadline_s is None else slow_deadline_s
         self.stats = [SeatStats() for _ in range(4)]
-        self.record: list[dict[str, Any]] = []
+        self.record = [] if record is None else record
         self._clock: set[int] = set()
 
     def deadline_ms(self, seat: int) -> int | None:

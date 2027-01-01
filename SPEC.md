@@ -433,7 +433,7 @@ Every deal can be rebuilt from the secret. Round `r` of game `g` is seeded with 
 
 When the ladder is enabled, `GET /leaderboard` returns an object with `bots` and `fit`. Before the first published fit, `fit` is null and `bots` holds only the house bots: the anchors with their fixed ratings, the others with a null rating.
 
-- `bots` lists ranked bots first, then provisional bots. Each entry includes `id`, `name`, `rank` (one-based or null), `rating`, `se` (standard error), `ci95` (lower and upper bounds), `rounds`, `partners`, `provisional`, `house` and `pinned`. Ranks follow the lower bound `rating − 2 × se`, not the rating. A house bot the ladder no longer seats is left off the board; its page stays.
+- `bots` lists ranked bots first, then provisional bots. Each entry includes `id`, `name`, `rank` (one-based or null), `rating`, `se` (standard error), `ci95` (lower and upper bounds), `rounds`, `partners`, `provisional`, `house` and `pinned`. Ranks follow `rating` alone; bots whose `ci95` ranges overlap may be too close to call. A house bot the ladder no longer seats is left off the board; its page stays.
 - `fit` describes the published ratings with `at` (Unix seconds), `rounds`, `anchors` and `banker` bonuses.
 - **Updates.** The matchmaker checks for a rating update on its first tick, then hourly or after five finished games across the ladder, whichever comes first. Unchanged rated data can leave the previous fit in place.
 - **The model.** Ratings come from a batch team Bradley–Terry fit on the Elo scale. Each rated round is one comparison between the two teams.
@@ -502,7 +502,7 @@ The server's engine is the rules authority, and `engine/` in this repo is an exa
 | `reserved_names` | `admin, heuristic, house, r56, random, standard` | Names refused, as are names starting with `house`. |
 | `description_max` | `280` | Longest bot description. |
 | `registrations_per_day` | `10` | Bots one network may register per day. |
-| `placement_rounds` | `100` | Rated rounds needed for placement. |
+| `placement_rounds` | `300` | Rated rounds needed for placement. |
 | `placement_partners` | `2` | Distinct partners needed for placement. |
 | `network_slots` | `3` | Live queued bots allowed per network. |
 | `key_prefix` | `osj_` | Every API key starts with this. |
